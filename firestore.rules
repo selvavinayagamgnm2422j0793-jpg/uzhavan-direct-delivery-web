@@ -1,0 +1,460 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Security Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'selvavinayagam603@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userRole() {
+      return hasUserDoc()
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
+        : 'none';
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedAdmin() || (isVerified() && userRole() == 'super_admin');
+    }
+
+    function isDeliveryAdmin() {
+      return isSuperAdmin() || (isVerified() && userRole() == 'delivery_admin');
+    }
+
+    function isDeliveryManager() {
+      return isDeliveryAdmin() || (isVerified() && userRole() == 'delivery_manager');
+    }
+
+    function isDeliveryPartner() {
+      return isVerified() && userRole() == 'delivery_partner';
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidCoord(lat, lng) {
+      return lat is number && lat >= -90 && lat <= 90 && lng is number && lng >= -180 && lng <= 180;
+    }
+
+    function isValidRole(role) {
+      return role in ['super_admin', 'delivery_admin', 'delivery_manager', 'delivery_partner', 'customer', 'farmer'];
+    }
+
+    function isValidJobStatus(status) {
+      return status in [
+        'pending_assignment',
+        'assigned',
+        'accepted',
+        'rejected',
+        'pickup_confirmed',
+        'out_for_delivery',
+        'delivered',
+        'failed'
+      ];
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'zoneId', 'phone', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && isValidRole(data.role)
+        && isOptString(data, 'zoneId', 64)
+        && isOptString(data, 'phone', 24)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidZone(data) {
+      return data.keys().hasAll(['id', 'name', 'district', 'hubAddress', 'centerLat', 'centerLng', 'radiusKm', 'slaMinutes', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'district', 'hubAddress', 'centerLat', 'centerLng', 'radiusKm', 'slaMinutes', 'managerId', 'managerName', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.district is string && data.district.size() >= 2 && data.district.size() <= 80
+        && data.hubAddress is string && data.hubAddress.size() >= 4 && data.hubAddress.size() <= 240
+        && isValidCoord(data.centerLat, data.centerLng)
+        && data.radiusKm is number && data.radiusKm > 0 && data.radiusKm <= 250
+        && data.slaMinutes is number && data.slaMinutes >= 15 && data.slaMinutes <= 1440
+        && isOptString(data, 'managerId', 128)
+        && isOptString(data, 'managerName', 120)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidManager(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'zoneId', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'zoneId', 'zoneName', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.zoneId is string && data.zoneId.size() >= 1 && data.zoneId.size() <= 64
+        && isOptString(data, 'zoneName', 100)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPartner(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'vehicleType', 'vehicleNumber', 'zoneId', 'availability', 'activeJobsCount', 'completedDeliveries', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'phone', 'vehicleType', 'vehicleNumber', 'zoneId', 'zoneName', 'availability', 'activeJobsCount', 'completedDeliveries', 'rating', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && isOptString(data, 'phone', 24)
+        && data.vehicleType in ['ev_van', 'mini_truck', 'ev_scooter', 'cold_van']
+        && data.vehicleNumber is string && data.vehicleNumber.size() >= 2 && data.vehicleNumber.size() <= 24
+        && data.zoneId is string && data.zoneId.size() >= 1 && data.zoneId.size() <= 64
+        && isOptString(data, 'zoneName', 100)
+        && data.availability in ['available', 'busy', 'offline']
+        && data.activeJobsCount is number && data.activeJobsCount >= 0 && data.activeJobsCount <= 100
+        && data.completedDeliveries is number && data.completedDeliveries >= 0 && data.completedDeliveries <= 100000
+        && (!('rating' in data) || (data.rating is number && data.rating >= 0 && data.rating <= 5))
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidJob(data) {
+      return data.keys().hasAll([
+          'orderId', 'orderNumber', 'status', 'paymentMethod', 'paymentStatus', 'paymentEligible',
+          'zoneId', 'pickupName', 'pickupAddress', 'pickupLat', 'pickupLng',
+          'dropoffName', 'dropoffAddress', 'dropoffLat', 'dropoffLng',
+          'itemsSummary', 'totalAmount', 'etaMinutes', 'otpVerified',
+          'sourceSystem', 'ecommerceSyncStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orderId', 'orderNumber', 'status', 'paymentMethod', 'paymentStatus', 'paymentEligible',
+          'zoneId', 'zoneName', 'managerId', 'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerVehicle',
+          'pickupName', 'pickupAddress', 'pickupLat', 'pickupLng',
+          'dropoffCustomerId', 'dropoffName', 'dropoffAddress', 'dropoffLat', 'dropoffLng',
+          'itemsSummary', 'totalAmount', 'etaMinutes',
+          'otpHash', 'otpSalt', 'otpVerified', 'failureReason',
+          'sourceSystem', 'ecommerceSyncStatus', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.orderId)
+        && data.orderNumber is string && data.orderNumber.size() >= 2 && data.orderNumber.size() <= 40
+        && isValidJobStatus(data.status)
+        && data.paymentMethod in ['prepaid', 'upi', 'card', 'cod']
+        && data.paymentStatus in ['paid', 'pending_cod', 'authorized', 'failed', 'refunded']
+        && data.paymentEligible is bool
+        && data.zoneId is string && data.zoneId.size() >= 1 && data.zoneId.size() <= 64
+        && isOptString(data, 'zoneName', 100)
+        && isOptString(data, 'managerId', 128)
+        && isOptString(data, 'assignedPartnerId', 128)
+        && isOptString(data, 'assignedPartnerName', 120)
+        && isOptString(data, 'assignedPartnerVehicle', 48)
+        && data.pickupName is string && data.pickupName.size() >= 2 && data.pickupName.size() <= 120
+        && data.pickupAddress is string && data.pickupAddress.size() >= 4 && data.pickupAddress.size() <= 260
+        && isValidCoord(data.pickupLat, data.pickupLng)
+        && isOptString(data, 'dropoffCustomerId', 128)
+        && data.dropoffName is string && data.dropoffName.size() >= 2 && data.dropoffName.size() <= 120
+        && data.dropoffAddress is string && data.dropoffAddress.size() >= 4 && data.dropoffAddress.size() <= 260
+        && isValidCoord(data.dropoffLat, data.dropoffLng)
+        && data.itemsSummary is string && data.itemsSummary.size() >= 2 && data.itemsSummary.size() <= 300
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 10000000
+        && data.etaMinutes is number && data.etaMinutes >= 0 && data.etaMinutes <= 1440
+        && isOptString(data, 'otpHash', 200)
+        && isOptString(data, 'otpSalt', 128)
+        && data.otpVerified is bool
+        && isOptString(data, 'failureReason', 260)
+        && data.sourceSystem is string && data.sourceSystem.size() >= 2 && data.sourceSystem.size() <= 64
+        && data.ecommerceSyncStatus in ['synced', 'pending', 'failed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAssignment(data) {
+      return data.keys().hasAll(['jobId', 'partnerId', 'assignedByUid', 'action', 'createdAt'])
+        && data.keys().hasOnly(['jobId', 'orderNumber', 'partnerId', 'partnerName', 'assignedByUid', 'action', 'note', 'createdAt'])
+        && isValidId(data.jobId)
+        && isOptString(data, 'orderNumber', 40)
+        && isValidId(data.partnerId)
+        && isOptString(data, 'partnerName', 120)
+        && data.assignedByUid == request.auth.uid
+        && data.action in ['assigned', 'accepted', 'rejected', 'reassigned']
+        && isOptString(data, 'note', 240)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStatusHistory(data) {
+      return data.keys().hasAll(['jobId', 'fromStatus', 'toStatus', 'actorUid', 'actorRole', 'syncStatus', 'createdAt'])
+        && data.keys().hasOnly(['jobId', 'orderNumber', 'fromStatus', 'toStatus', 'actorUid', 'actorName', 'actorRole', 'note', 'syncStatus', 'createdAt'])
+        && isValidId(data.jobId)
+        && isOptString(data, 'orderNumber', 40)
+        && data.fromStatus is string && data.fromStatus.size() >= 1 && data.fromStatus.size() <= 40
+        && isValidJobStatus(data.toStatus)
+        && data.actorUid == request.auth.uid
+        && isOptString(data, 'actorName', 120)
+        && isValidRole(data.actorRole)
+        && isOptString(data, 'note', 260)
+        && data.syncStatus in ['synced', 'pending', 'failed']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLocation(data) {
+      return data.keys().hasAll(['partnerId', 'lat', 'lng', 'updatedAt'])
+        && data.keys().hasOnly(['partnerId', 'jobId', 'lat', 'lng', 'heading', 'speedKmh', 'updatedAt'])
+        && isValidId(data.partnerId)
+        && isOptString(data, 'jobId', 128)
+        && isValidCoord(data.lat, data.lng)
+        && (!('heading' in data) || (data.heading is number && data.heading >= 0 && data.heading <= 360))
+        && (!('speedKmh' in data) || (data.speedKmh is number && data.speedKmh >= 0 && data.speedKmh <= 200))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['recipientRole', 'title', 'message', 'read', 'createdAt'])
+        && data.keys().hasOnly(['recipientUid', 'recipientRole', 'jobId', 'title', 'message', 'read', 'createdAt'])
+        && isOptString(data, 'recipientUid', 128)
+        && data.recipientRole in ['all', 'super_admin', 'delivery_admin', 'delivery_manager', 'delivery_partner', 'customer', 'farmer']
+        && isOptString(data, 'jobId', 128)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 120
+        && data.message is string && data.message.size() >= 2 && data.message.size() <= 280
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['actorUid', 'actorRole', 'action', 'targetType', 'targetId', 'createdAt'])
+        && data.keys().hasOnly(['actorUid', 'actorEmail', 'actorRole', 'action', 'targetType', 'targetId', 'details', 'createdAt'])
+        && data.actorUid == request.auth.uid
+        && isOptString(data, 'actorEmail', 200)
+        && isValidRole(data.actorRole)
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.targetType is string && data.targetType.size() >= 2 && data.targetType.size() <= 64
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+        && isOptString(data, 'details', 320)
+        && data.createdAt is timestamp;
+    }
+
+    // ---- Collection Security Rules ----
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isDeliveryManager());
+      allow list: if isDeliveryAdmin() || isDeliveryManager();
+      allow create: if isSignedIn() && isValidId(userId) && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrappedAdmin() && incoming().uid == userId && incoming().role == 'super_admin')
+          || (request.auth.uid == userId && incoming().uid == request.auth.uid && incoming().role == 'customer')
+          || (isDeliveryAdmin() && incoming().uid == userId)
+        );
+      allow update: if isSignedIn() && isValidId(userId) && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isDeliveryAdmin()
+          || (
+            request.auth.uid == userId
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'updatedAt'])
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(userId);
+    }
+
+    match /deliveryZones/{zoneId} {
+      allow get: if isSignedIn() && isValidId(zoneId);
+      allow list: if isSignedIn();
+      allow create: if isDeliveryAdmin() && isValidId(zoneId) && isValidZone(incoming())
+        && incoming().id == zoneId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isDeliveryAdmin() && isValidId(zoneId) && isValidZone(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isSuperAdmin() && isValidId(zoneId);
+    }
+
+    match /deliveryManagers/{managerId} {
+      allow get: if isSignedIn() && isValidId(managerId) && (request.auth.uid == managerId || isDeliveryAdmin());
+      allow list: if isDeliveryAdmin() || isDeliveryManager();
+      allow create: if isDeliveryAdmin() && isValidId(managerId) && isValidManager(incoming())
+        && incoming().uid == managerId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isDeliveryAdmin() && isValidId(managerId) && isValidManager(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isSuperAdmin() && isValidId(managerId);
+    }
+
+    match /deliveryPartners/{partnerId} {
+      allow get: if isSignedIn() && isValidId(partnerId) && (request.auth.uid == partnerId || isDeliveryManager());
+      allow list: if isDeliveryManager();
+      allow create: if isDeliveryAdmin() && isValidId(partnerId) && isValidPartner(incoming())
+        && incoming().uid == partnerId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(partnerId) && isValidPartner(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isDeliveryAdmin()
+          || (
+            isDeliveryManager()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['availability', 'activeJobsCount', 'zoneId', 'zoneName', 'updatedAt'])
+          )
+          || (
+            request.auth.uid == partnerId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['availability', 'updatedAt'])
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(partnerId);
+    }
+
+    match /deliveryJobs/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (
+        isDeliveryManager()
+        || existing().assignedPartnerId == request.auth.uid
+        || existing().dropoffCustomerId == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isDeliveryManager()
+        || resource.data.assignedPartnerId == request.auth.uid
+        || resource.data.dropoffCustomerId == request.auth.uid
+      );
+      allow create: if isDeliveryManager() && isValidId(orderId) && isValidJob(incoming())
+        && incoming().orderId == orderId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(orderId) && isValidJob(incoming())
+        && incoming().orderId == existing().orderId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isDeliveryAdmin()
+          || (
+            isDeliveryManager()
+            && existing().status != 'delivered'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerVehicle',
+              'managerId', 'etaMinutes', 'otpHash', 'otpSalt', 'otpVerified',
+              'failureReason', 'ecommerceSyncStatus', 'updatedAt'
+            ])
+          )
+          || (
+            isDeliveryPartner()
+            && existing().assignedPartnerId == request.auth.uid
+            && existing().status != 'delivered'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'otpVerified', 'failureReason', 'etaMinutes', 'ecommerceSyncStatus', 'updatedAt'
+            ])
+            && incoming().status in ['accepted', 'rejected', 'pickup_confirmed', 'out_for_delivery', 'delivered', 'failed']
+          )
+        );
+      allow delete: if isSuperAdmin() && isValidId(orderId);
+    }
+
+    match /deliveryAssignments/{assignmentId} {
+      allow get: if isSignedIn() && isValidId(assignmentId) && (
+        isDeliveryManager() || existing().partnerId == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isDeliveryManager() || resource.data.partnerId == request.auth.uid
+      );
+      allow create: if isSignedIn() && isValidId(assignmentId) && isValidAssignment(incoming())
+        && incoming().createdAt == request.time
+        && (isDeliveryManager() || (isDeliveryPartner() && incoming().partnerId == request.auth.uid));
+      allow update, delete: if false;
+    }
+
+    match /deliveryStatusHistory/{historyId} {
+      allow get: if isSignedIn() && isValidId(historyId) && isDeliveryManager();
+      allow list: if isSignedIn() && (isDeliveryManager() || resource.data.actorUid == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(historyId) && isValidStatusHistory(incoming())
+        && incoming().createdAt == request.time
+        && (isDeliveryManager() || isDeliveryPartner());
+      allow update, delete: if false;
+    }
+
+    match /deliveryLocations/{partnerId} {
+      allow get: if isSignedIn() && isValidId(partnerId);
+      allow list: if isDeliveryManager() || (isSignedIn() && resource.data.partnerId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(partnerId) && isValidLocation(incoming())
+        && incoming().partnerId == partnerId
+        && incoming().updatedAt == request.time
+        && (request.auth.uid == partnerId || isDeliveryAdmin());
+      allow update: if isSignedIn() && isValidId(partnerId) && isValidLocation(incoming())
+        && incoming().partnerId == existing().partnerId
+        && incoming().updatedAt == request.time
+        && (request.auth.uid == partnerId || isDeliveryAdmin());
+      allow delete: if isSuperAdmin() && isValidId(partnerId);
+    }
+
+    match /deliveryNotifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && (
+        isDeliveryAdmin()
+        || existing().recipientUid == request.auth.uid
+        || existing().recipientRole == userRole()
+        || existing().recipientRole == 'all'
+      );
+      allow list: if isSignedIn() && (
+        isDeliveryAdmin()
+        || resource.data.recipientUid == request.auth.uid
+        || resource.data.recipientRole == userRole()
+        || resource.data.recipientRole == 'all'
+      );
+      allow create: if isSignedIn() && isValidId(notificationId) && isValidNotification(incoming())
+        && incoming().createdAt == request.time
+        && (isDeliveryManager() || isDeliveryPartner());
+      allow update: if isSignedIn() && isValidId(notificationId) && isValidNotification(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read'])
+        && (
+          isDeliveryAdmin()
+          || existing().recipientUid == request.auth.uid
+          || existing().recipientRole == userRole()
+        );
+      allow delete: if isSuperAdmin() && isValidId(notificationId);
+    }
+
+    match /deliveryAuditLogs/{logId} {
+      allow get: if isDeliveryAdmin() && isValidId(logId);
+      allow list: if isDeliveryAdmin();
+      allow create: if isSignedIn() && isValidId(logId) && isValidAuditLog(incoming())
+        && incoming().createdAt == request.time
+        && (isDeliveryManager() || isDeliveryPartner());
+      allow update, delete: if false;
+    }
+  }
+}

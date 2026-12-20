@@ -1,0 +1,249 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Shared Firebase Auth user record mapping RBAC roles for Uzhavan Direct Delivery without duplicating customer/farmer accounts.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "delivery_admin", "delivery_manager", "delivery_partner", "customer", "farmer"]
+        },
+        "zoneId": { "type": "string", "maxLength": 64 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "active", "createdAt", "updatedAt"]
+    },
+    "DeliveryZone": {
+      "title": "DeliveryZone",
+      "description": "Regional agricultural dispatch zone managed by a delivery manager.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "district": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "hubAddress": { "type": "string", "minLength": 4, "maxLength": 240 },
+        "centerLat": { "type": "number" },
+        "centerLng": { "type": "number" },
+        "radiusKm": { "type": "number" },
+        "slaMinutes": { "type": "number" },
+        "managerId": { "type": "string", "maxLength": 128 },
+        "managerName": { "type": "string", "maxLength": 120 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "district", "hubAddress", "centerLat", "centerLng", "radiusKm", "slaMinutes", "active", "createdAt", "updatedAt"]
+    },
+    "DeliveryManager": {
+      "title": "DeliveryManager",
+      "description": "Regional delivery manager overseeing dispatch zones and partner allocations.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "zoneName": { "type": "string", "maxLength": 100 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "zoneId", "active", "createdAt", "updatedAt"]
+    },
+    "DeliveryPartner": {
+      "title": "DeliveryPartner",
+      "description": "Last-mile delivery partner handling farm pickups and customer drop-offs.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "vehicleType": { "type": "string", "enum": ["ev_van", "mini_truck", "ev_scooter", "cold_van"] },
+        "vehicleNumber": { "type": "string", "maxLength": 24 },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "zoneName": { "type": "string", "maxLength": 100 },
+        "availability": { "type": "string", "enum": ["available", "busy", "offline"] },
+        "activeJobsCount": { "type": "number" },
+        "completedDeliveries": { "type": "number" },
+        "rating": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "vehicleType", "vehicleNumber", "zoneId", "availability", "activeJobsCount", "completedDeliveries", "active", "createdAt", "updatedAt"]
+    },
+    "DeliveryJob": {
+      "title": "DeliveryJob",
+      "description": "Delivery job keyed strictly by the original E-Commerce order ID to prevent duplicate delivery jobs.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "status": {
+          "type": "string",
+          "enum": ["pending_assignment", "assigned", "accepted", "rejected", "pickup_confirmed", "out_for_delivery", "delivered", "failed"]
+        },
+        "paymentMethod": { "type": "string", "enum": ["prepaid", "upi", "card", "cod"] },
+        "paymentStatus": { "type": "string", "enum": ["paid", "pending_cod", "authorized", "failed", "refunded"] },
+        "paymentEligible": { "type": "boolean" },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "zoneName": { "type": "string", "maxLength": 100 },
+        "managerId": { "type": "string", "maxLength": 128 },
+        "assignedPartnerId": { "type": "string", "maxLength": 128 },
+        "assignedPartnerName": { "type": "string", "maxLength": 120 },
+        "assignedPartnerVehicle": { "type": "string", "maxLength": 48 },
+        "pickupName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "pickupAddress": { "type": "string", "minLength": 4, "maxLength": 260 },
+        "pickupLat": { "type": "number" },
+        "pickupLng": { "type": "number" },
+        "dropoffCustomerId": { "type": "string", "maxLength": 128 },
+        "dropoffName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "dropoffAddress": { "type": "string", "minLength": 4, "maxLength": 260 },
+        "dropoffLat": { "type": "number" },
+        "dropoffLng": { "type": "number" },
+        "itemsSummary": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "totalAmount": { "type": "number" },
+        "etaMinutes": { "type": "number" },
+        "otpHash": { "type": "string", "maxLength": 200 },
+        "otpSalt": { "type": "string", "maxLength": 128 },
+        "otpVerified": { "type": "boolean" },
+        "failureReason": { "type": "string", "maxLength": 260 },
+        "sourceSystem": { "type": "string", "maxLength": 64 },
+        "ecommerceSyncStatus": { "type": "string", "enum": ["synced", "pending", "failed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "orderNumber", "status", "paymentMethod", "paymentStatus", "paymentEligible", "zoneId", "pickupName", "pickupAddress", "pickupLat", "pickupLng", "dropoffName", "dropoffAddress", "dropoffLat", "dropoffLng", "itemsSummary", "totalAmount", "etaMinutes", "otpVerified", "sourceSystem", "ecommerceSyncStatus", "createdAt", "updatedAt"]
+    },
+    "DeliveryAssignment": {
+      "title": "DeliveryAssignment",
+      "description": "Audit record of each partner assignment, acceptance, or rejection for a delivery job.",
+      "type": "object",
+      "properties": {
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "partnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "partnerName": { "type": "string", "maxLength": 120 },
+        "assignedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "action": { "type": "string", "enum": ["assigned", "accepted", "rejected", "reassigned"] },
+        "note": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["jobId", "partnerId", "assignedByUid", "action", "createdAt"]
+    },
+    "DeliveryStatusHistory": {
+      "title": "DeliveryStatusHistory",
+      "description": "Immutable delivery lifecycle transition history for E-Commerce sync auditing.",
+      "type": "object",
+      "properties": {
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "fromStatus": { "type": "string", "maxLength": 40 },
+        "toStatus": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "actorRole": { "type": "string", "maxLength": 40 },
+        "note": { "type": "string", "maxLength": 260 },
+        "syncStatus": { "type": "string", "enum": ["synced", "pending", "failed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["jobId", "fromStatus", "toStatus", "actorUid", "actorRole", "syncStatus", "createdAt"]
+    },
+    "DeliveryLocation": {
+      "title": "DeliveryLocation",
+      "description": "Latest live GPS telemetry coordinate for a delivery partner on an active route.",
+      "type": "object",
+      "properties": {
+        "partnerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobId": { "type": "string", "maxLength": 128 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "heading": { "type": "number" },
+        "speedKmh": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["partnerId", "lat", "lng", "updatedAt"]
+    },
+    "DeliveryNotification": {
+      "title": "DeliveryNotification",
+      "description": "Role- and user-targeted operational notifications for dispatch and delivery events.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "recipientRole": { "type": "string", "maxLength": 40 },
+        "jobId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "message": { "type": "string", "minLength": 2, "maxLength": 280 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recipientRole", "title", "message", "read", "createdAt"]
+    },
+    "DeliveryAuditLog": {
+      "title": "DeliveryAuditLog",
+      "description": "Immutable security and privilege mutation audit log.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "actorRole": { "type": "string", "maxLength": 40 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "targetType": { "type": "string", "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 320 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorRole", "action", "targetType", "targetId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Role-based access profiles referencing existing Firebase Auth UIDs."
+    },
+    "/deliveryZones/{zoneId}": {
+      "schema": { "$ref": "#/entities/DeliveryZone" },
+      "description": "Regional agricultural dispatch zones."
+    },
+    "/deliveryManagers/{managerId}": {
+      "schema": { "$ref": "#/entities/DeliveryManager" },
+      "description": "Regional delivery manager profiles."
+    },
+    "/deliveryPartners/{partnerId}": {
+      "schema": { "$ref": "#/entities/DeliveryPartner" },
+      "description": "Delivery partner fleet profiles."
+    },
+    "/deliveryJobs/{orderId}": {
+      "schema": { "$ref": "#/entities/DeliveryJob" },
+      "description": "Delivery jobs keyed by original E-Commerce orderId for deduplication."
+    },
+    "/deliveryAssignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/DeliveryAssignment" },
+      "description": "Partner assignment and accept/reject history."
+    },
+    "/deliveryStatusHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/DeliveryStatusHistory" },
+      "description": "Immutable delivery lifecycle transition records."
+    },
+    "/deliveryLocations/{partnerId}": {
+      "schema": { "$ref": "#/entities/DeliveryLocation" },
+      "description": "Real-time GPS coordinates updated by active delivery partners."
+    },
+    "/deliveryNotifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/DeliveryNotification" },
+      "description": "Operational notifications for admins, managers, partners, and customers."
+    },
+    "/deliveryAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/DeliveryAuditLog" },
+      "description": "Security audit trail for privileged operations."
+    }
+  }
+}

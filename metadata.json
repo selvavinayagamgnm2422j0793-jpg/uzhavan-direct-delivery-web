@@ -1,0 +1,6 @@
+{
+  "name": "Uzhavan Direct Delivery Management",
+  "description": "Standalone delivery operations, fleet dispatch, live GPS tracking, and OTP verification portal integrating with Uzhavan Direct.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
