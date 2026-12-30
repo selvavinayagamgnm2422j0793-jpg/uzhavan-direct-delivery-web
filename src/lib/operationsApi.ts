@@ -463,7 +463,7 @@ export async function createDeliveryPartnerRecord(
   batch.set(doc(db, 'deliveryPartners', uid), {
     uid,
     displayName: payload.displayName.trim().slice(0, 120),
-    email: payload.email.trim().slice(0, 200),
+    email: payload.email.trim().toLowerCase().slice(0, 200),
     phone: payload.phone.trim().slice(0, 24),
     vehicleType: payload.vehicleType,
     vehicleNumber: payload.vehicleNumber.trim().toUpperCase().slice(0, 24),

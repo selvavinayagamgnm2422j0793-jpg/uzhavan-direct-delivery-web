@@ -32,6 +32,7 @@ import {
 } from '../../lib/operationsApi';
 import { LiveDispatchMap } from '../LiveDispatchMap';
 import { Button, Input } from '../ui/Button';
+import { AgriMartOrders } from './AgriMartOrders';
 
 export function PartnerDashboard({
   actor,
@@ -183,6 +184,7 @@ export function PartnerDashboard({
 
   return (
     <div className="space-y-6">
+      {actor.role === 'delivery_partner' && !isAdminPreview && <AgriMartOrders key={actor.uid} />}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div className="flex items-center gap-3">
           <div className="h-11 w-11 overflow-hidden rounded-full border border-[#E0E5E2] bg-[#EAF3EE] shrink-0">
