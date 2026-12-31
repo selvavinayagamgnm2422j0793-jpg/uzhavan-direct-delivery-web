@@ -253,6 +253,23 @@ export interface DeliveryAssignment {
   updatedAt?: Timestamp;
 }
 
+// Collection shared with AgriMart: `deliveryConfirmations/{requestId}`
+export type DeliveryConfirmationStatus = 'awaiting_customer' | 'confirmed' | 'disputed' | 'expired';
+
+export interface DeliveryConfirmation {
+  id?: string;
+  requestId: string;
+  orderId: string;
+  sellerOrderId: string;
+  customerId: string;
+  sellerId: string;
+  partnerId: string;
+  status: DeliveryConfirmationStatus;
+  requestedAt?: Timestamp;
+  confirmedAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
 // Collection shared with AgriMart: `trackingEvents/{id}`
 export interface TrackingEvent {
   id?: string;

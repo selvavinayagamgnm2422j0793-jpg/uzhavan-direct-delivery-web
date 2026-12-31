@@ -25,6 +25,7 @@ import { PartnerDashboard } from './components/dashboards/PartnerDashboard';
 import type {
   AppNotification,
   AuditLog,
+  DeliveryConfirmation,
   DeliveryLocation,
   DeliveryPartner,
   DeliveryRequest,
@@ -60,6 +61,7 @@ function WorkspaceShell() {
 
   const [zones, setZones] = useState<DeliveryZone[]>([]);
   const [requests, setRequests] = useState<DeliveryRequest[]>([]);
+  const [confirmations, setConfirmations] = useState<Record<string, DeliveryConfirmation>>({});
   const [partners, setPartners] = useState<DeliveryPartner[]>([]);
   const [locations, setLocations] = useState<DeliveryLocation[]>([]);
   const [users, setUsers] = useState<UserProfile[]>([]);
@@ -163,6 +165,31 @@ function WorkspaceShell() {
       );
     } else {
       setTrackingEvents([]);
+    }
+
+    // Real-time customer delivery confirmations (free Firestore workflow replacing OTP)
+    if (isManagerRole(role) || partnerApproved) {
+      const confirmQuery = isManagerRole(role)
+        ? query(collection(db, 'deliveryConfirmations'), limit(150))
+        : query(collection(db, 'deliveryConfirmations'), where('partnerId', '==', uid), limit(50));
+
+      unsubs.push(
+        onSnapshot(
+          confirmQuery,
+          (snap) => {
+            const next: Record<string, DeliveryConfirmation> = {};
+            snap.docs.forEach((d) => {
+              next[d.id] = { id: d.id, ...(d.data() as Omit<DeliveryConfirmation, 'id'>) };
+            });
+            setConfirmations(next);
+          },
+          (err) => {
+            console.warn('Firestore listener notice (deliveryConfirmations):', err);
+          },
+        ),
+      );
+    } else {
+      setConfirmations({});
     }
 
     // Notifications scoped to signed-in user
@@ -427,6 +454,7 @@ function WorkspaceShell() {
               actor={profile}
               partnerProfile={partnerProfile}
               requests={requests}
+              confirmations={confirmations}
               zones={zones}
               locations={locations}
               isAdminPreview={canAccessAdmin}

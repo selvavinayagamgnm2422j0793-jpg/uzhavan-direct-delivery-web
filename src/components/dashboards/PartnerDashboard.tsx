@@ -1,8 +1,7 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   CheckCircle2,
   Clock,
-  KeyRound,
   MapPin,
   Navigation,
   PackageCheck,
@@ -11,6 +10,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  DeliveryConfirmation,
   DeliveryLocation,
   DeliveryPartner,
   DeliveryRequest,
@@ -31,13 +31,12 @@ import {
 } from '../../lib/utils';
 import {
   acceptDeliveryRequestAtomic,
-  generateRequestOtp,
   rejectDeliveryRequestAtomic,
+  requestDeliveryConfirmation,
   submitPartnerApplication,
   transitionDeliveryRequestStatus,
   updatePartnerAvailability,
   updatePartnerLiveLocation,
-  verifyRequestOtp,
 } from '../../lib/operationsApi';
 import { LiveDispatchMap } from '../LiveDispatchMap';
 import { Button, Input, Select } from '../ui/Button';
@@ -47,6 +46,7 @@ export function PartnerDashboard({
   actor,
   partnerProfile,
   requests,
+  confirmations,
   zones,
   locations,
   isAdminPreview,
@@ -57,6 +57,7 @@ export function PartnerDashboard({
   actor: UserProfile;
   partnerProfile: DeliveryPartner | null;
   requests: DeliveryRequest[];
+  confirmations: Record<string, DeliveryConfirmation>;
   zones: DeliveryZone[];
   locations: DeliveryLocation[];
   isAdminPreview: boolean;
@@ -65,8 +66,7 @@ export function PartnerDashboard({
   onPartnerProfileUpdated: () => Promise<void>;
 }) {
   const [selectedRequestId, setSelectedRequestId] = useState<string>('');
-  const [otpInput, setOtpInput] = useState('');
-  const [generatedOtpPreview, setGeneratedOtpPreview] = useState<string | null>(null);
+  const prevStatusesRef = useRef<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(
     initialBanner
@@ -86,6 +86,27 @@ export function PartnerDashboard({
       setFeedback((prev) => (prev?.kind === 'error' ? null : prev));
     }
   }, [initialBanner, initialError]);
+
+  // Notify partner in real time when a customer confirms receipt and marks an order Delivered.
+  useEffect(() => {
+    const prev = prevStatusesRef.current;
+    const next: Record<string, string> = {};
+    for (const req of requests) {
+      const confStatus = confirmations[req.id]?.status;
+      const effectiveKey = `${req.status}:${confStatus || ''}`;
+      next[req.id] = effectiveKey;
+      const old = prev[req.id];
+      const wasActive = old && !old.startsWith('delivered:') && !old.endsWith(':confirmed');
+      const isNowDelivered = req.status === 'delivered' || confStatus === 'confirmed';
+      if (wasActive && isNowDelivered && (isAdminPreview || req.assignedPartnerId === actor.uid)) {
+        setFeedback({
+          kind: 'ok',
+          text: `Customer confirmed receipt for ${req.sellerOrderNumber || req.orderNumber}. Status updated to Delivered.`,
+        });
+      }
+    }
+    prevStatusesRef.current = next;
+  }, [requests, confirmations, actor.uid, isAdminPreview]);
 
   const {
     emailVerified,
@@ -326,12 +347,13 @@ export function PartnerDashboard({
       (isAdminPreview || r.assignedPartnerId === actor.uid) &&
       r.status !== 'delivered' &&
       r.status !== 'cancelled' &&
+      confirmations[r.id]?.status !== 'confirmed' &&
       r.assignedPartnerId !== null,
   );
   const myHistory = requests.filter(
     (r) =>
       (isAdminPreview || r.assignedPartnerId === actor.uid) &&
-      (r.status === 'delivered' || r.status === 'cancelled'),
+      (r.status === 'delivered' || r.status === 'cancelled' || confirmations[r.id]?.status === 'confirmed'),
   );
 
   const selectedRequest =
@@ -341,6 +363,7 @@ export function PartnerDashboard({
     availablePool[0] ||
     myHistory[0] ||
     null;
+  const selectedConfirmation = selectedRequest ? confirmations[selectedRequest.id] : undefined;
 
   const runAction = async (fn: () => Promise<void>, successMessage: string) => {
     setBusy(true);
@@ -366,49 +389,26 @@ export function PartnerDashboard({
     );
   };
 
-  const handleGenerateOtp = async () => {
+  const handleRequestDeliveryConfirmation = async () => {
     if (!selectedRequest) return;
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await generateRequestOtp(selectedRequest);
-      setGeneratedOtpPreview(res.previewOtp);
+      const res = await requestDeliveryConfirmation(actor, selectedRequest);
       setFeedback({
         kind: 'ok',
-        text: '6-digit OTP generated and hashed (scrypt). Share with customer for handover verification.',
+        text:
+          res.status === 'confirmed'
+            ? `Customer already confirmed ${selectedRequest.sellerOrderNumber || selectedRequest.orderNumber}. Marked Delivered.`
+            : res.alreadyRequested
+              ? 'Waiting for Customer Confirmation.'
+              : 'Delivery confirmation requested. Waiting for Customer Confirmation.',
       });
     } catch (err) {
-      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'OTP generation failed.' });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleVerifyAndComplete = async () => {
-    if (!selectedRequest) return;
-    if (!/^\d{6}$/.test(otpInput.trim())) {
-      setFeedback({ kind: 'error', text: 'Enter the 6-digit OTP provided by the customer.' });
-      return;
-    }
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const result = await verifyRequestOtp(selectedRequest, otpInput.trim());
-      if (!result.verified) {
-        setFeedback({ kind: 'error', text: result.error || 'OTP does not match.' });
-        return;
-      }
-      await transitionDeliveryRequestStatus(
-        actor,
-        selectedRequest,
-        'delivered',
-        'Delivery completed with verified 6-digit customer OTP.',
-      );
-      setOtpInput('');
-      setGeneratedOtpPreview(null);
-      setFeedback({ kind: 'ok', text: `Shipment ${selectedRequest.sellerOrderNumber} marked Delivered.` });
-    } catch (err) {
-      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Verification failed.' });
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Unable to request delivery confirmation.',
+      });
     } finally {
       setBusy(false);
     }
@@ -578,7 +578,6 @@ export function PartnerDashboard({
                     type="button"
                     onClick={() => {
                       setSelectedRequestId(req.id);
-                      setGeneratedOtpPreview(null);
                       setFeedback((prev) => (prev?.kind === 'error' ? null : prev));
                     }}
                     className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
@@ -590,7 +589,9 @@ export function PartnerDashboard({
                         {req.sellerOrderNumber || req.orderNumber}
                       </span>
                       <span className={`text-xs font-medium ${getStatusTextColor(req.status)}`}>
-                        {getStatusLabel(req.status)}
+                        {confirmations[req.id]?.status === 'awaiting_customer'
+                          ? 'Awaiting Confirmation'
+                          : getStatusLabel(req.status)}
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-[#52605B] truncate">
@@ -782,33 +783,38 @@ export function PartnerDashboard({
 
                 {selectedRequest.status === 'out_for_delivery' && (
                   <div className="border-t border-[#E0E5E2] pt-4 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-xs font-semibold text-[#111816]">
-                        <KeyRound className="h-4 w-4 text-[#1B5E3F]" />
-                        <span>Delivery OTP Verification</span>
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[#111816]">
+                      <CheckCircle2 className="h-4 w-4 text-[#1B5E3F]" />
+                      <span>Customer Delivery Confirmation</span>
+                    </div>
+                    {selectedConfirmation?.status === 'awaiting_customer' ? (
+                      <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-start gap-2.5">
+                        <Clock className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
+                        <div className="space-y-0.5">
+                          <p className="font-semibold">Waiting for Customer Confirmation</p>
+                          <p className="text-[11px] text-amber-800">
+                            Requested {formatTimestamp(selectedConfirmation.requestedAt)}. This order will automatically move to Delivered once the customer confirms receipt in AgriMart.
+                          </p>
+                        </div>
                       </div>
-                      <Button size="sm" variant="secondary" disabled={busy} onClick={handleGenerateOtp}>
-                        Generate OTP
-                      </Button>
-                    </div>
-                    {generatedOtpPreview && (
-                      <p className="rounded-lg bg-[#EAF3EE] px-3 py-2 text-xs text-[#144930]">
-                        Handover OTP:{' '}
-                        <strong className="font-mono tracking-widest">{generatedOtpPreview}</strong>{' '}
-                        (stored only as salted scrypt hash).
-                      </p>
+                    ) : selectedConfirmation?.status === 'confirmed' ? (
+                      <div className="rounded-lg border border-[#BBD7C7] bg-[#EAF3EE] px-3.5 py-2.5 text-xs text-[#144930] font-medium flex items-center gap-2">
+                        <CheckCircle2 className="h-4 w-4 shrink-0" />
+                        <span>Delivered — customer confirmed receipt.</span>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <p className="text-xs text-[#52605B]">
+                          After handing over the order, request confirmation from the customer. Only the customer can confirm receipt to mark the order Delivered.
+                        </p>
+                        {isApproved && selectedRequest.assignedPartnerId === actor.uid && (
+                          <Button disabled={busy} onClick={handleRequestDeliveryConfirmation}>
+                            <CheckCircle2 className="h-4 w-4" />
+                            Request Delivery Confirmation
+                          </Button>
+                        )}
+                      </div>
                     )}
-                    <div className="flex items-center gap-2">
-                      <Input
-                        value={otpInput}
-                        onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                        placeholder="6-digit customer OTP"
-                        className="font-mono tracking-widest"
-                      />
-                      <Button disabled={busy} onClick={handleVerifyAndComplete}>
-                        Verify OTP &amp; Complete Delivery
-                      </Button>
-                    </div>
                   </div>
                 )}
               </div>
@@ -846,20 +852,24 @@ export function PartnerDashboard({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#EEF1EF]">
-                    {myHistory.map((req) => (
-                      <tr key={req.id} className="hover:bg-[#F8FAF9]">
-                        <td className="px-4 py-2.5 font-mono font-medium text-[#111816]">
-                          {req.sellerOrderNumber || req.orderNumber}
-                        </td>
-                        <td className="px-4 py-2.5 text-[#111816]">{req.customerName}</td>
-                        <td className={`px-4 py-2.5 font-medium ${getStatusTextColor(req.status)}`}>
-                          {getStatusLabel(req.status)}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-mono text-[#52605B] tabular-nums">
-                          {formatTimestamp(req.updatedAt)}
-                        </td>
-                      </tr>
-                    ))}
+                    {myHistory.map((req) => {
+                      const displayStatus =
+                        confirmations[req.id]?.status === 'confirmed' ? 'delivered' : req.status;
+                      return (
+                        <tr key={req.id} className="hover:bg-[#F8FAF9]">
+                          <td className="px-4 py-2.5 font-mono font-medium text-[#111816]">
+                            {req.sellerOrderNumber || req.orderNumber}
+                          </td>
+                          <td className="px-4 py-2.5 text-[#111816]">{req.customerName}</td>
+                          <td className={`px-4 py-2.5 font-medium ${getStatusTextColor(displayStatus)}`}>
+                            {getStatusLabel(displayStatus)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono text-[#52605B] tabular-nums">
+                            {formatTimestamp(confirmations[req.id]?.confirmedAt || req.updatedAt)}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

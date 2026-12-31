@@ -5,6 +5,12 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
+import {
+  getOtpConfigStatus,
+  handleOtpGenerate,
+  handleOtpVerify,
+  safeEqualHex,
+} from './api/_lib/otpService';
 
 dotenv.config();
 
@@ -160,27 +166,7 @@ function trackingCors(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-// ---- OTP Hashing & Constant-Time Verification (scrypt) ----
-interface OtpRecord {
-  orderId: string;
-  otpHash: string;
-  otpSalt: string;
-  expiresAt: number;
-  attempts: number;
-  verified: boolean;
-}
-const otpStore = new Map<string, OtpRecord>();
-
-function hashOtp(otp: string, salt: string): string {
-  return crypto.scryptSync(otp, salt, 32).toString('hex');
-}
-
-function safeEqualHex(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'hex');
-  const bufB = Buffer.from(b, 'hex');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
+// ---- OTP handlers live in ./api/_lib/otpService (shared with Vercel serverless routes) ----
 
 // ---- Webhook Ingestion Deduplication & Tracking Cache ----
 interface SyncEvent {
@@ -232,16 +218,6 @@ function isSafeHttpsUrl(rawUrl: string): boolean {
 }
 
 // ---- Schemas ----
-const otpGenerateSchema = z.object({
-  orderId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-});
-
-const otpVerifySchema = z.object({
-  orderId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  otp: z.string().regex(/^\d{6}$/),
-  otpHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-  otpSalt: z.string().regex(/^[a-f0-9]{32}$/).optional(),
-});
 
 const trackingPublishSchema = z.object({
   orderId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
@@ -289,91 +265,25 @@ const orderWebhookSchema = z.object({
 
 // ---- API Routes ----
 app.get('/api/health', (_req: Request, res: Response) => {
+  const otpStatus = getOtpConfigStatus();
   res.json({
     ok: true,
     service: 'uzhavan-direct-delivery-api',
-    firebaseProjectId: FIREBASE_PROJECT_ID,
+    firebaseProjectId: otpStatus.firebaseProjectId,
+    firebaseDatabaseId: otpStatus.firebaseDatabaseId,
+    otpStorageConfigured: otpStatus.otpStorageConfigured,
+    otpEmailConfigured: otpStatus.otpEmailConfigured,
     webhookSecretConfigured: Boolean(process.env.UZHAVAN_WEBHOOK_SECRET),
     ecommerceSyncConfigured: Boolean(process.env.UZHAVAN_ECOMMERCE_SYNC_URL),
   });
 });
 
-app.post('/api/otp/generate', createRateLimiter(20, 60_000), requireFirebaseAuth, (req: AuthedRequest, res: Response) => {
-  const parsed = otpGenerateSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid request ID for OTP generation.' });
-    return;
-  }
-
-  const { orderId } = parsed.data;
-  const otp = String(crypto.randomInt(100000, 1000000));
-  const otpSalt = crypto.randomBytes(16).toString('hex');
-  const otpHash = hashOtp(otp, otpSalt);
-  const expiresAt = Date.now() + 15 * 60_000;
-
-  otpStore.set(orderId, {
-    orderId,
-    otpHash,
-    otpSalt,
-    expiresAt,
-    attempts: 0,
-    verified: false,
-  });
-
-  res.json({
-    orderId,
-    otpHash,
-    otpSalt,
-    expiresAt: new Date(expiresAt).toISOString(),
-    previewOtp: otp,
-  });
+app.post('/api/otp/generate', createRateLimiter(20, 60_000), async (req: Request, res: Response) => {
+  await handleOtpGenerate(req, res);
 });
 
-app.post('/api/otp/verify', createRateLimiter(15, 60_000), requireFirebaseAuth, (req: AuthedRequest, res: Response) => {
-  const parsed = otpVerifySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Enter a valid 6-digit OTP code.' });
-    return;
-  }
-
-  const { orderId, otp, otpHash, otpSalt } = parsed.data;
-  const record = otpStore.get(orderId);
-
-  if (record) {
-    if (record.attempts >= 5) {
-      res.status(429).json({ verified: false, error: 'Too many failed OTP attempts. Regenerate OTP.' });
-      return;
-    }
-    if (Date.now() > record.expiresAt) {
-      res.status(410).json({ verified: false, error: 'OTP has expired. Generate a new code.' });
-      return;
-    }
-    const candidateHash = hashOtp(otp, record.otpSalt);
-    if (!safeEqualHex(candidateHash, record.otpHash)) {
-      record.attempts += 1;
-      res.status(401).json({
-        verified: false,
-        error: 'Incorrect OTP code.',
-        attemptsRemaining: Math.max(0, 5 - record.attempts),
-      });
-      return;
-    }
-    record.verified = true;
-    res.json({ verified: true, orderId, verifiedAt: new Date().toISOString() });
-    return;
-  }
-
-  if (otpHash && otpSalt) {
-    const candidateHash = hashOtp(otp, otpSalt);
-    if (safeEqualHex(candidateHash, otpHash)) {
-      res.json({ verified: true, orderId, verifiedAt: new Date().toISOString() });
-      return;
-    }
-    res.status(401).json({ verified: false, error: 'Incorrect OTP code.' });
-    return;
-  }
-
-  res.status(404).json({ verified: false, error: 'No active OTP found for this shipment. Generate one first.' });
+app.post('/api/otp/verify', createRateLimiter(15, 60_000), async (req: Request, res: Response) => {
+  await handleOtpVerify(req, res);
 });
 
 app.post('/api/webhooks/order-created', createRateLimiter(30, 60_000), (req: Request, res: Response) => {

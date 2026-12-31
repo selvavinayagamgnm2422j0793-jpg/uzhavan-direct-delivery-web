@@ -29,6 +29,7 @@ import {
 } from './utils';
 import type {
   AgriMartOrder,
+  DeliveryConfirmation,
   DeliveryPartner,
   DeliveryRequest,
   DeliveryStatus,
@@ -135,7 +136,7 @@ const PARTNER_ALLOWED_TRANSITIONS: Record<string, DeliveryStatus[]> = {
   accepted: ['pickup_confirmed'],
   pickup_confirmed: ['picked_up'],
   picked_up: ['out_for_delivery'],
-  out_for_delivery: ['delivered'],
+  out_for_delivery: [],
 };
 
 function isUserRecordActive(userData: Record<string, unknown> | null | undefined): boolean {
@@ -1445,6 +1446,12 @@ export async function transitionDeliveryRequestStatus(
         }
       }
 
+      if (!isAdmin && nextStatus === 'delivered') {
+        throw new Error(
+          'Only the customer can confirm receipt and mark this order Delivered. Use "Request Delivery Confirmation" instead.',
+        );
+      }
+
       const allowedNext = isAdmin
         ? VALID_TRANSITIONS[current.status] || []
         : PARTNER_ALLOWED_TRANSITIONS[current.status] || [];
@@ -1600,6 +1607,7 @@ export async function transitionDeliveryRequestStatus(
     const rawMsg = err instanceof Error ? err.message : String(err);
     if (
       rawMsg.includes('Only the assigned approved delivery partner') ||
+      rawMsg.includes('Only the customer can confirm receipt') ||
       rawMsg.includes('Delivery assignment partner ID does not match') ||
       rawMsg.includes('Invalid status transition') ||
       rawMsg.includes('Your account is not active') ||
@@ -1795,65 +1803,155 @@ export async function reconcileConfirmedOrders(
   };
 }
 
-export async function generateRequestOtp(request: DeliveryRequest): Promise<{ previewOtp: string; expiresAt: string }> {
-  const headers = await getAuthBearerHeaders();
-  const res = await fetch('/api/otp/generate', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ orderId: request.id }),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Unable to generate OTP code.');
-  }
-  const data = (await res.json()) as {
-    otpHash: string;
-    otpSalt: string;
-    expiresAt: string;
-    previewOtp: string;
-  };
-  try {
-    await updateDoc(doc(db, 'deliveryRequests', request.id), {
-      otpHash: data.otpHash,
-      otpSalt: data.otpSalt,
-      otpVerified: false,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    // Non-blocking: server otpStore remains authoritative when partner updates
-    // on deliveryRequests are restricted strictly to ['status', 'liveLocation', 'updatedAt'].
-    console.warn('[DeliveryOps] Optional OTP hash mirror skipped', {
-      projectId: FIREBASE_PROJECT_ID,
-      databaseId: FIRESTORE_DATABASE_ID,
-      failedOperation: 'generateRequestOtp',
-      documentPath: `deliveryRequests/${request.id}`,
-      changedFieldNames: ['otpHash', 'otpSalt', 'otpVerified', 'updatedAt'],
-      errorCode: (err as { code?: string })?.code || 'unknown',
-    });
-  }
-  return { previewOtp: data.previewOtp, expiresAt: data.expiresAt };
-}
-
-export async function verifyRequestOtp(
+/**
+ * Free, zero-secret Customer Delivery Confirmation workflow.
+ * Creates `deliveryConfirmations/{requestId}` with status `awaiting_customer` and `serverTimestamp()`.
+ * Only the assigned, approved, active, email-verified delivery partner can request confirmation
+ * once the shipment reaches `out_for_delivery`. Does not mark `deliveryRequests` as `delivered`
+ * and does not call any external OTP API or require service account credentials.
+ */
+export async function requestDeliveryConfirmation(
+  actor: UserProfile,
   request: DeliveryRequest,
-  otp: string,
-): Promise<{ verified: boolean; error?: string }> {
-  const headers = await getAuthBearerHeaders();
-  const res = await fetch('/api/otp/verify', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      orderId: request.id,
-      otp,
-      otpHash: request.otpHash,
-      otpSalt: request.otpSalt,
-    }),
-  });
-  const data = (await res.json().catch(() => ({}))) as { verified?: boolean; error?: string };
-  if (!res.ok || !data.verified) {
-    return { verified: false, error: data.error || 'OTP verification failed.' };
+): Promise<{ status: DeliveryConfirmation['status']; alreadyRequested: boolean }> {
+  const authDiag = await ensureAuthenticatedActor(actor.uid);
+  const now = serverTimestamp();
+
+  let requestStatusBefore: string | null = request.status || null;
+  let partnerVerificationStatus: string | null = null;
+  let userActive = true;
+  let assignedPartnerMatch = false;
+  const writesAttempted: WriteAttemptLog[] = [];
+
+  try {
+    const result = await runTransaction(db, async (tx) => {
+      writesAttempted.length = 0;
+      const reqRef = doc(db, 'deliveryRequests', request.id);
+      const userRef = doc(db, 'users', authDiag.uid);
+      const partnerRef = doc(db, 'deliveryPartners', authDiag.uid);
+      const confirmRef = doc(db, 'deliveryConfirmations', request.id);
+
+      const [reqSnap, userSnap, partnerSnap, confirmSnap] = await Promise.all([
+        tx.get(reqRef),
+        tx.get(userRef),
+        tx.get(partnerRef),
+        tx.get(confirmRef),
+      ]);
+
+      if (!authDiag.emailVerifiedClaim) {
+        throw new Error(
+          'Your email verification claim is missing or could not be verified. Please sign out, verify your email, and sign in again.',
+        );
+      }
+      if (!reqSnap.exists()) {
+        throw new Error('Delivery request not found.');
+      }
+
+      const current = reqSnap.data() as DeliveryRequest;
+      requestStatusBefore = current.status || null;
+
+      const userData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+      const partnerData = partnerSnap.exists() ? (partnerSnap.data() as Record<string, unknown>) : null;
+
+      userActive = isUserRecordActive(userData);
+      if (!userActive) {
+        throw new Error('Your account is not active and cannot request delivery confirmation.');
+      }
+
+      partnerVerificationStatus = partnerData
+        ? String((partnerData as unknown as DeliveryPartner).verificationStatus || '')
+        : null;
+      const isApprovedPartner = partnerSnap.exists() && partnerVerificationStatus === 'approved';
+      assignedPartnerMatch =
+        typeof current.assignedPartnerId === 'string' && current.assignedPartnerId === authDiag.uid;
+
+      if (!isApprovedPartner || !assignedPartnerMatch) {
+        throw new Error(
+          'Only the assigned, approved delivery partner can request delivery confirmation for this order.',
+        );
+      }
+
+      if (current.status !== 'out_for_delivery') {
+        throw new Error(
+          'Delivery confirmation can only be requested when the order is Out for Delivery.',
+        );
+      }
+
+      if (
+        !current.orderId ||
+        !current.sellerOrderId ||
+        !current.customerId ||
+        !current.sellerId
+      ) {
+        throw new Error(
+          'This delivery request is missing required order, seller, or customer IDs.',
+        );
+      }
+
+      if (confirmSnap.exists()) {
+        const existing = confirmSnap.data() as Partial<DeliveryConfirmation>;
+        if (existing.status === 'awaiting_customer' || existing.status === 'confirmed') {
+          return { status: existing.status, alreadyRequested: true };
+        }
+      }
+
+      const confirmPayload = {
+        requestId: request.id,
+        orderId: String(current.orderId),
+        sellerOrderId: String(current.sellerOrderId),
+        customerId: String(current.customerId),
+        sellerId: String(current.sellerId),
+        partnerId: authDiag.uid,
+        status: 'awaiting_customer' as const,
+        requestedAt: now,
+        updatedAt: now,
+      };
+      writesAttempted.push({
+        collection: 'deliveryConfirmations',
+        operation: confirmSnap.exists() ? 'update' : 'create',
+        path: `deliveryConfirmations/${request.id}`,
+        changedFields: Object.keys(confirmPayload),
+      });
+      tx.set(confirmRef, confirmPayload);
+
+      return { status: 'awaiting_customer' as const, alreadyRequested: false };
+    });
+
+    return result;
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (
+      rawMsg.includes('Only the assigned, approved delivery partner') ||
+      rawMsg.includes('Delivery confirmation can only be requested') ||
+      rawMsg.includes('missing required order') ||
+      rawMsg.includes('Your account is not active') ||
+      rawMsg.includes('Your email verification claim is missing') ||
+      rawMsg.includes('Delivery request not found')
+    ) {
+      throw err;
+    }
+    logDeliveryWriteDiagnostic({
+      functionName: 'requestDeliveryConfirmation',
+      requestId: request.id,
+      uid: authDiag.uid,
+      emailVerifiedProp: authDiag.emailVerifiedProp,
+      emailVerifiedClaim: authDiag.emailVerifiedClaim,
+      partnerVerificationStatus,
+      userActive,
+      assignedPartnerMatch,
+      requestStatusBefore,
+      targetStatus: 'awaiting_customer',
+      writesAttempted,
+      err,
+    });
+    const code = (err as { code?: string })?.code;
+    if (code === 'permission-denied') {
+      throw new Error(
+        `Firestore denied creating deliveryConfirmations/${request.id} in database ${FIRESTORE_DATABASE_ID}. Verify the deliveryConfirmations rules are published in Firebase Console and try again.`,
+      );
+    }
+    handleFirestoreError(err, OperationType.WRITE, `deliveryConfirmations/${request.id}`);
   }
-  return { verified: true };
 }
 
 export async function updatePartnerLiveLocation(
