@@ -174,20 +174,27 @@ function logDeliveryWriteDiagnostic(payload: {
   requestStatusBefore: string | null;
   targetStatus: string | null;
   writesAttempted: WriteAttemptLog[];
+  schemaCheck?: Record<string, unknown>;
   err: unknown;
 }): void {
   const errorCode = (payload.err as { code?: string })?.code || 'unknown';
   const errorMessage = payload.err instanceof Error ? payload.err.message : String(payload.err);
-  const lastWrite = payload.writesAttempted[payload.writesAttempted.length - 1] || null;
+  const isMultiWriteTx = payload.writesAttempted.length > 1;
+  const singleWrite = payload.writesAttempted.length === 1 ? payload.writesAttempted[0] : null;
+  // Never blame the last queued write when Firestore rolls back an atomic multi-write transaction.
+  const reportedPath = isMultiWriteTx
+    ? `transaction:deliveryRequests/${payload.requestId}`
+    : singleWrite?.path || `deliveryRequests/${payload.requestId}`;
   // Safe development diagnostics: NEVER log credentials, tokens, passwords, or customer PII.
   console.error('[DeliveryOps] Write rejected', {
     projectId: FIREBASE_PROJECT_ID,
     databaseId: FIRESTORE_DATABASE_ID,
     failedOperation: payload.functionName,
-    documentPath: lastWrite?.path || `deliveryRequests/${payload.requestId}`,
+    documentPath: reportedPath,
+    atomicRollback: isMultiWriteTx,
     currentStatus: payload.requestStatusBefore,
     requestedStatus: payload.targetStatus,
-    changedFieldNames: lastWrite?.changedFields || [],
+    changedFieldNames: singleWrite?.changedFields || payload.writesAttempted.map((w) => `${w.collection}:${w.changedFields.join(',')}`),
     uid: payload.uid,
     emailVerifiedProp: payload.emailVerifiedProp,
     emailVerifiedClaim: payload.emailVerifiedClaim,
@@ -199,6 +206,7 @@ function logDeliveryWriteDiagnostic(payload: {
     ...(typeof payload.assignmentPartnerMatch === 'boolean'
       ? { assignmentPartnerMatch: payload.assignmentPartnerMatch }
       : {}),
+    ...(payload.schemaCheck ? { schemaCheck: payload.schemaCheck } : {}),
     writesAttempted: payload.writesAttempted,
     errorCode,
     errorMessage: errorMessage.slice(0, 240),
@@ -1259,6 +1267,7 @@ export async function transitionDeliveryRequestStatus(
   let userActive = true;
   let assignedPartnerMatch = false;
   let assignmentPartnerMatch = true;
+  let schemaCheck: Record<string, unknown> | undefined;
   let committedOrderId = request.orderId || '';
   let committedSellerOrderId = request.sellerOrderId || '';
   let committedByAdmin = false;
@@ -1285,13 +1294,39 @@ export async function transitionDeliveryRequestStatus(
       committedOrderId = current.orderId || request.orderId || '';
       committedSellerOrderId = current.sellerOrderId || request.sellerOrderId || '';
 
-      userActive = isUserRecordActive(userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null);
+      const userData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+      const partnerData = partnerSnap.exists() ? (partnerSnap.data() as Record<string, unknown>) : null;
+      const assignData = assignSnap.exists() ? (assignSnap.data() as Record<string, unknown>) : null;
+      const liveLoc = current.liveLocation;
+
+      // Safe schema flags only (no PII, no customer contact/address info, no credentials)
+      schemaCheck = {
+        reqHasOrderId: typeof current.orderId === 'string' && current.orderId.length > 0,
+        reqHasSellerOrderId: typeof current.sellerOrderId === 'string' && current.sellerOrderId.length > 0,
+        reqHasCustomerId: typeof current.customerId === 'string' && current.customerId.length > 0,
+        reqHasSellerId: typeof current.sellerId === 'string' && current.sellerId.length > 0,
+        reqHasLiveLocation: 'liveLocation' in current,
+        reqLiveLocationValid:
+          !('liveLocation' in current) ||
+          liveLoc === null ||
+          (typeof liveLoc === 'object' &&
+            typeof liveLoc.lat === 'number' &&
+            typeof liveLoc.lng === 'number'),
+        assignExists: assignSnap.exists(),
+        assignHasAcceptedAt: assignData ? 'acceptedAt' in assignData && Boolean(assignData.acceptedAt) : null,
+        assignStatus: assignData ? String(assignData.status || '') : null,
+        partnerDocKeys: partnerData ? Object.keys(partnerData).sort() : [],
+        userDocRole: userData ? String(userData.role || '') : null,
+        userDocStatus: userData ? String(userData.status || '') : null,
+      };
+
+      userActive = isUserRecordActive(userData);
       if (!userActive) {
         throw new Error('Your account is not active and cannot update delivery statuses.');
       }
 
-      partnerVerificationStatus = partnerSnap.exists()
-        ? String((partnerSnap.data() as DeliveryPartner).verificationStatus || '')
+      partnerVerificationStatus = partnerData
+        ? String((partnerData as unknown as DeliveryPartner).verificationStatus || '')
         : null;
 
       const isAdmin = isAdminRole(actor.role) || actor.role === 'delivery_manager';
@@ -1485,8 +1520,16 @@ export async function transitionDeliveryRequestStatus(
       requestStatusBefore,
       targetStatus: nextStatus,
       writesAttempted,
+      schemaCheck,
       err,
     });
+    const code = (err as { code?: string })?.code;
+    if (code === 'permission-denied') {
+      const collections = Array.from(new Set(writesAttempted.map((w) => w.collection))).join(', ');
+      throw new Error(
+        `Firestore denied the atomic status update (${requestStatusBefore} → ${nextStatus}) across [${collections || 'deliveryRequests'}] in database ${FIRESTORE_DATABASE_ID}. Publish the updated Firestore security rules for deliveryRequests, deliveryAssignments, and trackingEvents (plus helper functions) in Firebase Console and try again.`,
+      );
+    }
     handleFirestoreError(err, OperationType.UPDATE, `deliveryRequests/${request.id}`);
   }
 }
