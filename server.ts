@@ -11,6 +11,7 @@ dotenv.config();
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
+const FIREBASE_PROJECT_ID = process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || 'tangential-yew-pdrm3';
 
 app.set('trust proxy', 1);
 app.use(
@@ -51,8 +52,95 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
   };
 }
 
+// ---- Firebase ID Token Verification (RS256 via Google Public X.509 Certs, Zero IAM Required) ----
+interface DecodedFirebaseToken {
+  uid: string;
+  email?: string;
+  email_verified?: boolean;
+  aud: string;
+  iss: string;
+  exp: number;
+  iat: number;
+  sub: string;
+}
+
+interface AuthedRequest extends Request {
+  auth?: DecodedFirebaseToken;
+}
+
+let cachedCerts: { keys: Record<string, string>; expiresAt: number } | null = null;
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  if (cachedCerts && Date.now() < cachedCerts.expiresAt) {
+    return cachedCerts.keys;
+  }
+  const resp = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+  );
+  if (!resp.ok) {
+    throw new Error('Failed to fetch Firebase public signing certificates.');
+  }
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  const keys = (await resp.json()) as Record<string, string>;
+  cachedCerts = { keys, expiresAt: Date.now() + Math.max(60, maxAgeSec) * 1000 };
+  return keys;
+}
+
+function base64UrlToBuffer(input: string): Buffer {
+  const pad = '='.repeat((4 - (input.length % 4)) % 4);
+  return Buffer.from(input.replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64');
+}
+
+async function verifyFirebaseIdToken(token: string): Promise<DecodedFirebaseToken> {
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new Error('Malformed JWT.');
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = JSON.parse(base64UrlToBuffer(headerB64).toString('utf8')) as { alg?: string; kid?: string };
+  if (header.alg !== 'RS256' || !header.kid) throw new Error('Invalid token algorithm or key ID.');
+
+  const certs = await getFirebasePublicCerts();
+  const cert = certs[header.kid];
+  if (!cert) throw new Error('Signing certificate not found for token.');
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const sigBuf = base64UrlToBuffer(signatureB64);
+  if (!verifier.verify(cert, sigBuf)) throw new Error('Invalid token signature.');
+
+  const payload = JSON.parse(base64UrlToBuffer(payloadB64).toString('utf8')) as DecodedFirebaseToken;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== FIREBASE_PROJECT_ID) throw new Error('Token audience mismatch.');
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) throw new Error('Token issuer mismatch.');
+  if (!payload.sub || payload.sub.length > 128) throw new Error('Invalid token subject.');
+  if (!payload.exp || payload.exp <= nowSec) throw new Error('Token expired.');
+  if (payload.iat && payload.iat > nowSec + 300) throw new Error('Token issued in the future.');
+
+  return { ...payload, uid: payload.sub };
+}
+
+async function requireFirebaseAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required (missing Bearer ID token).' });
+    return;
+  }
+  const token = header.slice(7).trim();
+  try {
+    req.auth = await verifyFirebaseIdToken(token);
+    next();
+  } catch (err) {
+    res.status(401).json({ error: err instanceof Error ? err.message : 'Invalid Firebase ID token.' });
+  }
+}
+
 // ---- Scoped CORS for Customer Tracking Endpoint ----
-const allowedOrigins = (process.env.UZHAVAN_ALLOWED_ORIGINS || 'https://uzhavan-direct-psi.vercel.app')
+const allowedOrigins = (
+  process.env.UZHAVAN_ALLOWED_ORIGINS ||
+  'https://agrimart-gray.vercel.app,https://uzhavan-direct-delivery-web.vercel.app'
+)
   .split(',')
   .map((o) => o.trim())
   .filter(Boolean);
@@ -94,7 +182,7 @@ function safeEqualHex(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-// ---- Webhook Ingestion Deduplication & Public Tracking Cache ----
+// ---- Webhook Ingestion Deduplication & Tracking Cache ----
 interface SyncEvent {
   eventId: string;
   orderId: string;
@@ -157,19 +245,20 @@ const otpVerifySchema = z.object({
 
 const trackingPublishSchema = z.object({
   orderId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  orderNumber: z.string().min(2).max(40),
+  orderNumber: z.string().min(1).max(60),
   status: z.enum([
-    'pending_assignment',
-    'assigned',
+    'order_confirmed',
+    'pending',
+    'partner_assigned',
     'accepted',
-    'rejected',
     'pickup_confirmed',
+    'picked_up',
     'out_for_delivery',
     'delivered',
-    'failed',
+    'cancelled',
   ]),
   etaMinutes: z.number().min(0).max(1440),
-  zoneName: z.string().min(1).max(100),
+  zoneName: z.string().min(1).max(120),
   partnerName: z.string().max(120).nullable().optional(),
   partnerVehicle: z.string().max(48).nullable().optional(),
   lastLocation: z
@@ -183,25 +272,19 @@ const trackingPublishSchema = z.object({
 });
 
 const orderWebhookSchema = z.object({
-  orderId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional(),
-  id: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional(),
-  orderNumber: z.string().min(2).max(40).optional(),
-  paymentMethod: z.string().max(32).optional(),
-  paymentStatus: z.string().max(32).optional(),
-  totalAmount: z.number().nonnegative().max(10000000).optional(),
-  total: z.number().nonnegative().max(10000000).optional(),
-  customerName: z.string().max(120).optional(),
-  customerId: z.string().max(128).optional(),
-  deliveryAddress: z.string().max(260).optional(),
-  shippingAddress: z.string().max(260).optional(),
-  dropoffLat: z.number().min(-90).max(90).optional(),
-  dropoffLng: z.number().min(-180).max(180).optional(),
-  farmerName: z.string().max(120).optional(),
-  pickupAddress: z.string().max(260).optional(),
-  pickupLat: z.number().min(-90).max(90).optional(),
-  pickupLng: z.number().min(-180).max(180).optional(),
-  zoneId: z.string().max(64).optional(),
-  itemsSummary: z.string().max(300).optional(),
+  orderId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  sellerOrderId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  orderNumber: z.string().min(1).max(60),
+  sellerOrderNumber: z.string().min(1).max(60).optional(),
+  paymentMethod: z.string().min(1).max(32),
+  paymentStatus: z.string().min(1).max(32),
+  totalAmount: z.number().nonnegative().max(10000000),
+  customerName: z.string().min(1).max(120),
+  customerId: z.string().min(1).max(128),
+  deliveryAddress: z.string().min(1).max(400),
+  storeName: z.string().min(1).max(120),
+  pickupAddress: z.string().min(1).max(400),
+  itemsSummary: z.string().max(500).optional(),
 });
 
 // ---- API Routes ----
@@ -209,15 +292,16 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
     service: 'uzhavan-direct-delivery-api',
+    firebaseProjectId: FIREBASE_PROJECT_ID,
     webhookSecretConfigured: Boolean(process.env.UZHAVAN_WEBHOOK_SECRET),
     ecommerceSyncConfigured: Boolean(process.env.UZHAVAN_ECOMMERCE_SYNC_URL),
   });
 });
 
-app.post('/api/otp/generate', createRateLimiter(20, 60_000), (req: Request, res: Response) => {
+app.post('/api/otp/generate', createRateLimiter(20, 60_000), requireFirebaseAuth, (req: AuthedRequest, res: Response) => {
   const parsed = otpGenerateSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid orderId for OTP generation.' });
+    res.status(400).json({ error: 'Invalid request ID for OTP generation.' });
     return;
   }
 
@@ -236,7 +320,6 @@ app.post('/api/otp/generate', createRateLimiter(20, 60_000), (req: Request, res:
     verified: false,
   });
 
-  // Never store plaintext OTP in Firestore; previewOtp is returned transiently for dispatch confirmation.
   res.json({
     orderId,
     otpHash,
@@ -246,7 +329,7 @@ app.post('/api/otp/generate', createRateLimiter(20, 60_000), (req: Request, res:
   });
 });
 
-app.post('/api/otp/verify', createRateLimiter(15, 60_000), (req: Request, res: Response) => {
+app.post('/api/otp/verify', createRateLimiter(15, 60_000), requireFirebaseAuth, (req: AuthedRequest, res: Response) => {
   const parsed = otpVerifySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Enter a valid 6-digit OTP code.' });
@@ -280,7 +363,6 @@ app.post('/api/otp/verify', createRateLimiter(15, 60_000), (req: Request, res: R
     return;
   }
 
-  // Fallback verification against salted hash stored in Firestore (works across server restarts)
   if (otpHash && otpSalt) {
     const candidateHash = hashOtp(otp, otpSalt);
     if (safeEqualHex(candidateHash, otpHash)) {
@@ -291,24 +373,26 @@ app.post('/api/otp/verify', createRateLimiter(15, 60_000), (req: Request, res: R
     return;
   }
 
-  res.status(404).json({ verified: false, error: 'No active OTP found for this order. Generate one first.' });
+  res.status(404).json({ verified: false, error: 'No active OTP found for this shipment. Generate one first.' });
 });
 
 app.post('/api/webhooks/order-created', createRateLimiter(30, 60_000), (req: Request, res: Response) => {
   const secret = process.env.UZHAVAN_WEBHOOK_SECRET || '';
+  if (!secret) {
+    res.status(503).json({ error: 'Webhook secret not configured on server (UZHAVAN_WEBHOOK_SECRET).' });
+    return;
+  }
+
   const signatureHeader = String(req.headers['x-uzhavan-signature'] || '');
   const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(req.body);
-
-  if (secret) {
-    if (!signatureHeader || !/^[a-f0-9]{64}$/i.test(signatureHeader)) {
-      res.status(401).json({ error: 'Missing or malformed x-uzhavan-signature header.' });
-      return;
-    }
-    const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-    if (!safeEqualHex(signatureHeader.toLowerCase(), expected.toLowerCase())) {
-      res.status(401).json({ error: 'Invalid webhook HMAC signature.' });
-      return;
-    }
+  if (!signatureHeader || !/^[a-f0-9]{64}$/i.test(signatureHeader)) {
+    res.status(401).json({ error: 'Missing or malformed x-uzhavan-signature header.' });
+    return;
+  }
+  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+  if (!safeEqualHex(signatureHeader.toLowerCase(), expected.toLowerCase())) {
+    res.status(401).json({ error: 'Invalid webhook HMAC signature.' });
+    return;
   }
 
   const parsed = orderWebhookSchema.safeParse(req.body);
@@ -318,128 +402,113 @@ app.post('/api/webhooks/order-created', createRateLimiter(30, 60_000), (req: Req
   }
 
   const raw = parsed.data;
-  const orderId = raw.orderId || raw.id;
-  if (!orderId) {
-    res.status(400).json({ error: 'Order payload must include orderId or id.' });
+  const dedupeKey = `dreq_${raw.sellerOrderId}`;
+  if (processedOrderIds.has(dedupeKey)) {
+    res.status(200).json({ duplicate: true, requestId: dedupeKey, message: 'Shipment already ingested.' });
     return;
   }
 
-  if (processedOrderIds.has(orderId)) {
-    res.status(200).json({ duplicate: true, orderId, message: 'Order already ingested.' });
-    return;
-  }
-
-  const paymentMethod = (raw.paymentMethod || 'prepaid').toLowerCase();
-  const paymentStatus = (raw.paymentStatus || 'paid').toLowerCase();
+  const paymentMethod = raw.paymentMethod.toLowerCase();
+  const paymentStatus = raw.paymentStatus.toLowerCase();
   const paymentEligible =
     paymentStatus === 'paid' ||
+    paymentStatus === 'captured' ||
     paymentStatus === 'authorized' ||
-    (paymentMethod === 'cod' && paymentStatus === 'pending_cod');
+    paymentStatus === 'verified' ||
+    ((paymentMethod === 'cod' || paymentMethod === 'cash_on_delivery') &&
+      paymentStatus !== 'failed' &&
+      paymentStatus !== 'cancelled' &&
+      paymentStatus !== 'refunded');
 
   if (!paymentEligible) {
     syncEvents.unshift({
       eventId: `evt-${crypto.randomBytes(4).toString('hex')}`,
-      orderId,
-      orderNumber: raw.orderNumber || orderId,
+      orderId: raw.orderId,
+      orderNumber: raw.orderNumber,
       status: 'payment_ineligible',
       direction: 'inbound_order',
       deliveryState: 'skipped',
       timestamp: new Date().toISOString(),
-      summary: `Skipped order (${paymentMethod}/${paymentStatus}).`,
+      summary: `Skipped shipment (${paymentMethod}/${paymentStatus}).`,
     });
-    res.status(202).json({ accepted: false, orderId, reason: 'Payment not eligible for dispatch.' });
+    res.status(202).json({ accepted: false, requestId: dedupeKey, reason: 'Payment not eligible for dispatch.' });
     return;
   }
 
-  processedOrderIds.add(orderId);
-  const normalized = {
-    orderId,
-    orderNumber: raw.orderNumber || `UD-${orderId.slice(-6).toUpperCase()}`,
-    paymentMethod,
-    paymentStatus,
-    paymentEligible: true,
-    zoneId: raw.zoneId || 'zone-chennai-central',
-    pickupName: raw.farmerName || 'Partner Farm Pickup',
-    pickupAddress: raw.pickupAddress || 'Poonamallee Farm Cluster, Chennai',
-    pickupLat: raw.pickupLat ?? 13.0475,
-    pickupLng: raw.pickupLng ?? 80.0945,
-    dropoffCustomerId: raw.customerId || '',
-    dropoffName: raw.customerName || 'Uzhavan Customer',
-    dropoffAddress: raw.deliveryAddress || raw.shippingAddress || 'Adyar, Chennai',
-    dropoffLat: raw.dropoffLat ?? 13.0067,
-    dropoffLng: raw.dropoffLng ?? 80.2572,
-    itemsSummary: raw.itemsSummary || 'Fresh Farm Produce Crate',
-    totalAmount: raw.totalAmount ?? raw.total ?? 0,
-  };
-
+  processedOrderIds.add(dedupeKey);
   syncEvents.unshift({
     eventId: `evt-${crypto.randomBytes(4).toString('hex')}`,
-    orderId: normalized.orderId,
-    orderNumber: normalized.orderNumber,
-    status: 'pending_assignment',
+    orderId: raw.orderId,
+    orderNumber: raw.orderNumber,
+    status: 'pending',
     direction: 'inbound_order',
     deliveryState: 'delivered',
     timestamp: new Date().toISOString(),
-    summary: `Normalized order from E-Commerce webhook (${normalized.paymentMethod}).`,
+    summary: `Validated shipment ${raw.sellerOrderNumber || raw.sellerOrderId} (${paymentMethod}).`,
   });
   if (syncEvents.length > 40) syncEvents.pop();
 
-  res.status(201).json({ accepted: true, duplicate: false, normalizedJob: normalized });
+  res.status(201).json({ accepted: true, duplicate: false, requestId: dedupeKey });
 });
 
-app.post('/api/ecommerce/sync-order-status', createRateLimiter(30, 60_000), async (req: Request, res: Response) => {
-  const schema = z.object({
-    orderId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-    orderNumber: z.string().min(2).max(40),
-    status: z.string().min(2).max(40),
-    note: z.string().max(240).optional(),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid sync status payload.' });
-    return;
-  }
-
-  const { orderId, orderNumber, status, note } = parsed.data;
-  const syncUrl = process.env.UZHAVAN_ECOMMERCE_SYNC_URL || '';
-  let deliveryState: 'delivered' | 'queued' = 'queued';
-
-  if (syncUrl && isSafeHttpsUrl(syncUrl)) {
-    try {
-      const payload = JSON.stringify({ orderId, status, note, syncedAt: new Date().toISOString() });
-      const secret = process.env.UZHAVAN_WEBHOOK_SECRET || '';
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (secret) {
-        headers['x-uzhavan-signature'] = crypto.createHmac('sha256', secret).update(payload).digest('hex');
-      }
-      const response = await fetch(syncUrl, { method: 'POST', headers, body: payload });
-      if (response.ok) deliveryState = 'delivered';
-    } catch {
-      deliveryState = 'queued';
+app.post(
+  '/api/ecommerce/sync-order-status',
+  createRateLimiter(30, 60_000),
+  requireFirebaseAuth,
+  async (req: AuthedRequest, res: Response) => {
+    const schema = z.object({
+      orderId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+      orderNumber: z.string().min(1).max(60),
+      status: z.string().min(1).max(40),
+      note: z.string().max(260).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid sync status payload.' });
+      return;
     }
-  }
 
-  const event: SyncEvent = {
-    eventId: `evt-${crypto.randomBytes(4).toString('hex')}`,
-    orderId,
-    orderNumber,
-    status,
-    direction: 'outbound_status',
-    deliveryState,
-    timestamp: new Date().toISOString(),
-    summary: note || `Status synced to ${status}.`,
-  };
-  syncEvents.unshift(event);
-  if (syncEvents.length > 40) syncEvents.pop();
+    const { orderId, orderNumber, status, note } = parsed.data;
+    const syncUrl = process.env.UZHAVAN_ECOMMERCE_SYNC_URL || '';
+    let deliveryState: 'delivered' | 'queued' = 'queued';
 
-  res.json({ ok: true, event });
-});
+    if (syncUrl && isSafeHttpsUrl(syncUrl)) {
+      try {
+        const payload = JSON.stringify({ orderId, status, note, syncedAt: new Date().toISOString() });
+        const secret = process.env.UZHAVAN_WEBHOOK_SECRET || '';
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (secret) {
+          headers['x-uzhavan-signature'] = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+        }
+        const response = await fetch(syncUrl, { method: 'POST', headers, body: payload });
+        if (response.ok) deliveryState = 'delivered';
+      } catch {
+        deliveryState = 'queued';
+      }
+    }
 
-app.get('/api/ecommerce/sync-events', (_req: Request, res: Response) => {
+    const event: SyncEvent = {
+      eventId: `evt-${crypto.randomBytes(4).toString('hex')}`,
+      orderId,
+      orderNumber,
+      status,
+      direction: 'outbound_status',
+      deliveryState,
+      timestamp: new Date().toISOString(),
+      summary: note || `Status synced to ${status}.`,
+    };
+    syncEvents.unshift(event);
+    if (syncEvents.length > 40) syncEvents.pop();
+
+    res.json({ ok: true, event });
+  },
+);
+
+app.get('/api/ecommerce/sync-events', requireFirebaseAuth, (_req: AuthedRequest, res: Response) => {
   res.json({ events: syncEvents });
 });
 
-app.post('/api/tracking/publish', createRateLimiter(60, 60_000), (req: Request, res: Response) => {
+app.post('/api/tracking/publish', createRateLimiter(60, 60_000), requireFirebaseAuth, (req: AuthedRequest, res: Response) => {
   const parsed = trackingPublishSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid tracking payload.' });
@@ -477,7 +546,7 @@ app.get('/api/tracking/:orderId', trackingCors, createRateLimiter(60, 60_000), (
   res.json({ tracking: record });
 });
 
-app.get('/api/integration/artifacts', (_req: Request, res: Response) => {
+app.get('/api/integration/artifacts', requireFirebaseAuth, (_req: AuthedRequest, res: Response) => {
   const readSafe = (relPath: string): string => {
     const base = path.resolve(process.cwd());
     const target = path.resolve(base, relPath);

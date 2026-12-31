@@ -1,37 +1,53 @@
 import type { Timestamp } from 'firebase/firestore';
 
+// Supports both AgriMart (`admin`, `delivery`, `customer`, `farmer`) and extended Delivery RBAC roles.
 export type UserRole =
+  | 'admin'
   | 'super_admin'
   | 'delivery_admin'
   | 'delivery_manager'
+  | 'delivery'
   | 'delivery_partner'
   | 'customer'
   | 'farmer';
 
-export type JobStatus =
-  | 'pending_assignment'
-  | 'assigned'
+// AgriMart-compatible delivery workflow statuses.
+// UI renders canonical labels:
+// order_confirmed -> Order Confirmed
+// pending -> Pending Assignment
+// partner_assigned -> Partner Assigned
+// accepted -> Accepted
+// pickup_confirmed / picked_up -> Picked Up
+// out_for_delivery -> Out for Delivery
+// delivered -> Delivered
+// cancelled -> Cancelled
+export type DeliveryStatus =
+  | 'order_confirmed'
+  | 'pending'
+  | 'partner_assigned'
   | 'accepted'
-  | 'rejected'
   | 'pickup_confirmed'
+  | 'picked_up'
   | 'out_for_delivery'
   | 'delivered'
-  | 'failed';
+  | 'cancelled';
 
-export type PaymentMethod = 'prepaid' | 'upi' | 'card' | 'cod';
-export type PaymentStatus = 'paid' | 'pending_cod' | 'authorized' | 'failed' | 'refunded';
-export type VehicleType = 'ev_van' | 'mini_truck' | 'ev_scooter' | 'cold_van';
+export type PartnerVerificationStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
+export type VehicleType = 'ev_van' | 'mini_truck' | 'ev_scooter' | 'cold_van' | 'bike' | 'van';
 export type PartnerAvailability = 'available' | 'busy' | 'offline';
-export type SyncStatus = 'synced' | 'pending' | 'failed';
 
 export interface UserProfile {
   uid: string;
   email: string;
-  displayName: string;
+  fullName?: string;
+  displayName?: string;
   role: UserRole;
   zoneId?: string;
   phone?: string;
-  active: boolean;
+  status?: 'active' | 'inactive' | 'suspended' | 'blocked';
+  active?: boolean;
+  blocked?: boolean;
+  fcmToken?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -52,99 +68,199 @@ export interface DeliveryZone {
   updatedAt?: Timestamp;
 }
 
-export interface DeliveryManager {
-  uid: string;
-  displayName: string;
-  email: string;
-  zoneId: string;
-  zoneName?: string;
-  active: boolean;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
-}
-
 export interface DeliveryPartner {
-  uid: string;
-  displayName: string;
-  email: string;
-  phone?: string;
-  vehicleType: VehicleType;
-  vehicleNumber: string;
-  zoneId: string;
+  id?: string;
+  userId: string;
+  fullName: string;
+  email?: string;
+  phone: string;
+  vehicleType?: VehicleType;
+  vehicleNumber?: string;
+  serviceArea?: string;
+  zoneId?: string;
   zoneName?: string;
-  availability: PartnerAvailability;
-  activeJobsCount: number;
-  completedDeliveries: number;
-  rating?: number;
-  active: boolean;
+  licenseNumber?: string;
+  availability?: PartnerAvailability;
+  verificationStatus: PartnerVerificationStatus;
+  activeJobsCount?: number;
+  completedDeliveries?: number;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
 
-export interface DeliveryJob {
+export interface PickupAddress {
+  storeName?: string;
+  district?: string;
+  state?: string;
+  line1?: string;
+  lat?: number;
+  lng?: number;
+}
+
+export interface DeliveryAddress {
+  fullName?: string;
+  phone?: string;
+  line1?: string;
+  addressLine1?: string;
+  addressLine2?: string;
+  street?: string;
+  city?: string;
+  district?: string;
+  state?: string;
+  pinCode?: string;
+  pincode?: string;
+  fullAddress?: string;
+  lat?: number;
+  lng?: number;
+}
+
+export interface OrderItemSnapshot {
+  productId?: string;
+  productName?: string;
+  name?: string;
+  title?: string;
+  quantity?: number;
+  qty?: number;
+  unit?: string;
+  price?: number;
+  subtotal?: number;
+}
+
+export interface AgriMartOrder {
+  id: string;
+  orderNumber: string;
+  customerId: string;
+  customerEmail?: string;
+  paymentMethod: string;
+  paymentStatus: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  orderStatus: string;
+  deliveryStatus?: DeliveryStatus;
+  assignedPartnerId?: string | null;
+  assignedPartnerName?: string | null;
+  assignedPartnerPhone?: string | null;
+  sellerOrderIds?: string[];
+  deliveryAddress?: string | DeliveryAddress;
+  itemCount?: number;
+  total: number;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface SellerOrder {
+  id: string;
+  mainOrderId: string;
+  sellerOrderNumber: string;
+  customerId: string;
+  customerName: string;
+  sellerId: string;
+  storeName: string;
+  items: OrderItemSnapshot[];
+  subtotal: number;
+  commissionRate?: number;
+  commissionAmount?: number;
+  netFarmerAmount?: number;
+  status: string;
+  deliveryPartnerId?: string;
+  deliveryPartnerName?: string;
+  deliveryPartnerPhone?: string;
+  trackingCode?: string;
+  cancellationReason?: string;
+  returnReason?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface Shipment {
+  id: string;
+  sellerOrderId: string;
+  mainOrderId: string;
+  sellerId: string;
+  storeName: string;
+  customerId: string;
+  deliveryPartnerId?: string;
+  deliveryPartnerName?: string;
+  pickupLocation?: string;
+  deliveryAddress?: string | DeliveryAddress;
+  status: string;
+  trackingCode?: string;
+  history?: Array<{ status: string; note?: string; timestamp?: string }>;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+// Primary collection shared with AgriMart: `deliveryRequests/dreq_{sellerOrderId}`
+export interface DeliveryRequest {
+  id: string;
   orderId: string;
   orderNumber: string;
-  status: JobStatus;
-  paymentMethod: PaymentMethod;
-  paymentStatus: PaymentStatus;
-  paymentEligible: boolean;
-  zoneId: string;
-  zoneName?: string;
-  managerId?: string;
-  assignedPartnerId?: string;
-  assignedPartnerName?: string;
-  assignedPartnerVehicle?: string;
-  pickupName: string;
-  pickupAddress: string;
-  pickupLat: number;
-  pickupLng: number;
-  dropoffCustomerId?: string;
-  dropoffName: string;
-  dropoffAddress: string;
-  dropoffLat: number;
-  dropoffLng: number;
-  itemsSummary: string;
-  totalAmount: number;
-  etaMinutes: number;
+  sellerOrderId: string;
+  sellerOrderNumber: string;
+  shipmentId?: string;
+  customerId: string;
+  customerName: string;
+  sellerId: string;
+  storeName: string;
+  pickupAddress: string | PickupAddress;
+  deliveryAddress: string | DeliveryAddress;
+  items: OrderItemSnapshot[];
+  orderTotal: number;
+  deliveryFee: number;
+  paymentMethod: string;
+  paymentStatus: string;
+  assignedPartnerId: string | null;
+  assignedPartnerName?: string | null;
+  assignedPartnerPhone?: string | null;
+  rejectedBy?: string[];
+  status: DeliveryStatus;
+  trackingCode?: string;
   otpHash?: string;
   otpSalt?: string;
-  otpVerified: boolean;
+  otpVerified?: boolean;
   failureReason?: string;
-  sourceSystem: string;
-  ecommerceSyncStatus: SyncStatus;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
 
+// Collection shared with AgriMart: `deliveryAssignments/{requestId}`
 export interface DeliveryAssignment {
   id?: string;
-  jobId: string;
-  orderNumber?: string;
+  requestId: string;
+  orderId: string;
+  sellerOrderId: string;
   partnerId: string;
-  partnerName?: string;
-  assignedByUid: string;
-  action: 'assigned' | 'accepted' | 'rejected' | 'reassigned';
-  note?: string;
-  createdAt?: Timestamp;
+  partnerName: string;
+  partnerPhone: string;
+  customerId: string;
+  sellerId: string;
+  storeName: string;
+  deliveryFee: number;
+  status: DeliveryStatus;
+  acceptedAt?: Timestamp;
+  updatedAt?: Timestamp;
 }
 
-export interface DeliveryStatusHistory {
+// Collection shared with AgriMart: `trackingEvents/{id}`
+export interface TrackingEvent {
   id?: string;
-  jobId: string;
-  orderNumber?: string;
-  fromStatus: string;
-  toStatus: JobStatus;
-  actorUid: string;
-  actorName?: string;
-  actorRole: UserRole;
-  note?: string;
-  syncStatus: SyncStatus;
-  createdAt?: Timestamp;
+  orderId: string;
+  sellerOrderId: string;
+  requestId: string;
+  customerId: string;
+  sellerId: string;
+  assignedPartnerId: string | null;
+  status: string;
+  note: string;
+  updatedBy: string;
+  location: { lat: number; lng: number } | null;
+  timestamp?: Timestamp;
 }
 
+// Optional live GPS telemetry collection (Delivery Website extension)
 export interface DeliveryLocation {
   partnerId: string;
-  jobId?: string;
+  requestId?: string;
   lat: number;
   lng: number;
   heading?: number;
@@ -152,25 +268,28 @@ export interface DeliveryLocation {
   updatedAt?: Timestamp;
 }
 
-export interface DeliveryNotification {
+// Collection shared with AgriMart: `notifications/{id}`
+export interface AppNotification {
   id?: string;
-  recipientUid?: string;
-  recipientRole: 'all' | UserRole;
-  jobId?: string;
+  userId: string;
   title: string;
   message: string;
+  type?: string;
   read: boolean;
+  orderId?: string;
+  deliveryRequestId?: string;
+  pickupLocation?: string;
   createdAt?: Timestamp;
 }
 
-export interface DeliveryAuditLog {
+// Collection shared with AgriMart: `auditLogs/{id}`
+export interface AuditLog {
   id?: string;
   actorUid: string;
-  actorEmail?: string;
-  actorRole: UserRole;
+  actorEmail: string;
   action: string;
-  targetType: string;
-  targetId: string;
-  details?: string;
+  entityType: string;
+  entityId: string;
+  summary: string;
   createdAt?: Timestamp;
 }

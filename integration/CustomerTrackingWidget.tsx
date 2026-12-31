@@ -1,6 +1,8 @@
 /**
- * Drop-in React tracking component for the existing Uzhavan Direct Customer Dashboard.
- * Fetches non-PII live delivery status from the standalone Delivery Management API.
+ * Drop-in React tracking component for the AgriMart Customer Dashboard
+ * (https://agrimart-gray.vercel.app/).
+ * Fetches non-PII live delivery status from the Uzhavan Direct Delivery API
+ * (https://uzhavan-direct-delivery-web.vercel.app/).
  */
 import { useEffect, useState } from 'react';
 
@@ -17,10 +19,10 @@ export interface CustomerTrackingData {
 }
 
 export function CustomerTrackingWidget({
-  apiBaseUrl,
+  apiBaseUrl = 'https://uzhavan-direct-delivery-web.vercel.app',
   orderId,
 }: {
-  apiBaseUrl: string;
+  apiBaseUrl?: string;
   orderId: string;
 }) {
   const [data, setData] = useState<CustomerTrackingData | null>(null);
@@ -58,13 +60,9 @@ export function CustomerTrackingWidget({
         <h3 className="font-semibold text-neutral-900">Order {data.orderNumber}</h3>
         <span className="font-mono text-xs text-emerald-700">{data.status.replace(/_/g, ' ')}</span>
       </div>
-      <p className="mt-2 text-neutral-600">
-        {data.zoneName} · ETA {data.etaMinutes} mins
-      </p>
+      <p className="mt-2 text-neutral-600">{data.zoneName}</p>
       {data.partnerName && (
-        <p className="mt-1 text-neutral-600">
-          Partner: {data.partnerName} ({data.partnerVehicle || 'EV Fleet'})
-        </p>
+        <p className="mt-1 text-neutral-600">Partner: {data.partnerName}</p>
       )}
     </div>
   );

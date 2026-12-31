@@ -10,46 +10,55 @@ import {
 } from 'recharts';
 import {
   Bell,
+  CheckCircle2,
   Code2,
   Download,
-  Plus,
+  RefreshCw,
   Search,
   Shield,
-  Webhook,
+  XCircle,
 } from 'lucide-react';
 import type {
-  DeliveryAuditLog,
-  DeliveryJob,
+  AppNotification,
+  AuditLog,
   DeliveryLocation,
-  DeliveryNotification,
   DeliveryPartner,
+  DeliveryRequest,
   DeliveryZone,
   UserProfile,
   UserRole,
-  VehicleType,
 } from '../../types/delivery';
 import {
-  JOB_STATUS_LABELS,
-  JOB_STATUS_TEXT_COLOR,
+  DELIVERY_STATUS_LABELS,
   ROLE_LABELS,
   VEHICLE_LABELS,
+  VERIFICATION_LABELS,
+  VERIFICATION_TEXT_COLOR,
+  formatAddress,
   formatINR,
+  formatItemsSummary,
   formatTimestamp,
+  getStatusLabel,
+  getStatusTextColor,
+  getUserDisplayName,
 } from '../../lib/utils';
 import {
-  assignPartnerToJob,
-  createDeliveryJobRecord,
-  createDeliveryPartnerRecord,
+  assignPartnerToRequest,
   createDeliveryZone,
   markNotificationRead,
+  reconcileConfirmedOrders,
+  updatePartnerVerificationStatus,
   updateUserRoleByAdmin,
 } from '../../lib/operationsApi';
-import { seedInitialOperationsData } from '../../lib/seedData';
-import { FIREBASE_PROJECT_ID, FIRESTORE_DATABASE_ID } from '../../lib/firebase';
+import {
+  FIREBASE_PROJECT_ID,
+  FIRESTORE_DATABASE_ID,
+  getAuthBearerHeaders,
+} from '../../lib/firebase';
 import { LiveDispatchMap } from '../LiveDispatchMap';
 import { Button, Input, Select } from '../ui/Button';
 
-type AdminTab = 'overview' | 'orders' | 'fleet' | 'rbac' | 'integration';
+type AdminTab = 'overview' | 'orders' | 'partners' | 'zones' | 'rbac' | 'integration';
 
 interface IntegrationArtifacts {
   cloudFunctions: string;
@@ -61,7 +70,7 @@ interface IntegrationArtifacts {
 
 export function AdminDashboard({
   actor,
-  jobs,
+  requests,
   partners,
   zones,
   locations,
@@ -70,184 +79,129 @@ export function AdminDashboard({
   auditLogs,
 }: {
   actor: UserProfile;
-  jobs: DeliveryJob[];
+  requests: DeliveryRequest[];
   partners: DeliveryPartner[];
   zones: DeliveryZone[];
   locations: DeliveryLocation[];
   users: UserProfile[];
-  notifications: DeliveryNotification[];
-  auditLogs: DeliveryAuditLog[];
+  notifications: AppNotification[];
+  auditLogs: AuditLog[];
 }) {
   const [tab, setTab] = useState<AdminTab>('overview');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
-  const [selectedJob, setSelectedJob] = useState<DeliveryJob | null>(null);
+  const [selectedRequest, setSelectedRequest] = useState<DeliveryRequest | null>(null);
   const [assignPartnerId, setAssignPartnerId] = useState('');
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
-  // Forms
   const [zoneForm, setZoneForm] = useState({
     name: '',
-    district: 'Madurai',
+    district: '',
     hubAddress: '',
-    centerLat: '9.9252',
-    centerLng: '78.1198',
+    centerLat: '',
+    centerLng: '',
     radiusKm: '20',
-    slaMinutes: '50',
-  });
-  const [partnerForm, setPartnerForm] = useState({
-    displayName: '',
-    email: '',
-    phone: '+91 ',
-    vehicleType: 'ev_van' as VehicleType,
-    vehicleNumber: '',
-    zoneId: zones[0]?.id || '',
-  });
-  const [orderForm, setOrderForm] = useState({
-    orderId: `UD-ORD-${Math.floor(1000 + Math.random() * 9000)}`,
-    orderNumber: `UD-${Math.floor(1000 + Math.random() * 9000)}`,
-    paymentMethod: 'upi' as 'prepaid' | 'upi' | 'card' | 'cod',
-    pickupName: 'Green Valley Farm',
-    pickupAddress: 'Tambaram Farm Road, Chennai',
-    dropoffName: 'Priya Subramanian',
-    dropoffAddress: '15 Besant Nagar Beach Rd, Chennai',
-    itemsSummary: 'Organic mangoes 2kg, Curry leaves, Shallots 1kg',
-    totalAmount: '780',
+    slaMinutes: '60',
   });
 
-  // Integration artifacts
   const [artifacts, setArtifacts] = useState<IntegrationArtifacts | null>(null);
-  const [artifactView, setArtifactView] = useState<keyof IntegrationArtifacts>('cloudFunctions');
+  const [artifactView, setArtifactView] = useState<keyof IntegrationArtifacts>('firestoreRules');
   const [syncEvents, setSyncEvents] = useState<
     Array<{ eventId: string; orderNumber: string; direction: string; status: string; deliveryState: string; timestamp: string; summary: string }>
   >([]);
 
   useEffect(() => {
     if (tab !== 'integration') return;
-    fetch('/api/integration/artifacts')
-      .then((r) => r.json())
-      .then((d: IntegrationArtifacts) => setArtifacts(d))
-      .catch(() => {});
-    fetch('/api/ecommerce/sync-events')
-      .then((r) => r.json())
-      .then((d: { events: typeof syncEvents }) => setSyncEvents(d.events || []))
-      .catch(() => {});
+    let active = true;
+    (async () => {
+      const headers = await getAuthBearerHeaders();
+      fetch('/api/integration/artifacts', { headers })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: IntegrationArtifacts | null) => {
+          if (active && d) setArtifacts(d);
+        })
+        .catch(() => {});
+      fetch('/api/ecommerce/sync-events', { headers })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { events?: typeof syncEvents } | null) => {
+          if (active && d?.events) setSyncEvents(d.events);
+        })
+        .catch(() => {});
+    })();
+    return () => {
+      active = false;
+    };
   }, [tab]);
 
-  const filteredJobs = jobs.filter((job) => {
-    const matchesStatus = statusFilter === 'all' || job.status === statusFilter;
+  const approvedPartners = partners.filter((p) => p.verificationStatus === 'approved');
+  const pendingPartners = partners.filter((p) => p.verificationStatus === 'pending');
+
+  const filteredRequests = requests.filter((req) => {
+    const matchesStatus =
+      statusFilter === 'all' ||
+      req.status === statusFilter ||
+      (statusFilter === 'picked_up' && req.status === 'pickup_confirmed');
     const q = search.trim().toLowerCase();
     const matchesQuery =
       !q ||
-      job.orderId.toLowerCase().includes(q) ||
-      job.orderNumber.toLowerCase().includes(q) ||
-      job.dropoffName.toLowerCase().includes(q) ||
-      job.pickupName.toLowerCase().includes(q);
+      req.orderId.toLowerCase().includes(q) ||
+      (req.orderNumber || '').toLowerCase().includes(q) ||
+      (req.sellerOrderNumber || '').toLowerCase().includes(q) ||
+      (req.customerName || '').toLowerCase().includes(q) ||
+      (req.storeName || '').toLowerCase().includes(q);
     return matchesStatus && matchesQuery;
   });
 
+  const completedDeliveries = requests.filter((r) => r.status === 'delivered');
+  const deliveredOrderValue = completedDeliveries.reduce((sum, r) => sum + Number(r.orderTotal || 0), 0);
+
   const statusChartData = [
-    { name: 'Pending', count: jobs.filter((j) => j.status === 'pending_assignment').length },
-    { name: 'Assigned', count: jobs.filter((j) => j.status === 'assigned' || j.status === 'accepted').length },
-    { name: 'Picked Up', count: jobs.filter((j) => j.status === 'pickup_confirmed').length },
-    { name: 'Transit', count: jobs.filter((j) => j.status === 'out_for_delivery').length },
-    { name: 'Delivered', count: jobs.filter((j) => j.status === 'delivered').length },
-    { name: 'Failed', count: jobs.filter((j) => j.status === 'failed' || j.status === 'rejected').length },
+    { name: 'Confirmed', count: requests.filter((r) => r.status === 'order_confirmed').length },
+    { name: 'Pending', count: requests.filter((r) => r.status === 'pending').length },
+    { name: 'Assigned', count: requests.filter((r) => r.status === 'partner_assigned').length },
+    { name: 'Accepted', count: requests.filter((r) => r.status === 'accepted').length },
+    { name: 'Picked Up', count: requests.filter((r) => r.status === 'picked_up' || r.status === 'pickup_confirmed').length },
+    { name: 'Transit', count: requests.filter((r) => r.status === 'out_for_delivery').length },
+    { name: 'Delivered', count: completedDeliveries.length },
+    { name: 'Cancelled', count: requests.filter((r) => r.status === 'cancelled').length },
   ];
 
-  const handleSeedData = async () => {
+  const handleReconcile = async () => {
     setBusy(true);
     setBanner(null);
     try {
-      await seedInitialOperationsData(actor.uid, actor.email);
+      const result = await reconcileConfirmedOrders(actor);
       setBanner({
         kind: 'ok',
-        text: 'Starter operations data initialized (2 zones, 2 partners, 3 jobs, live GPS).',
+        text: `Reconciliation complete: checked ${result.checked} seller orders, created ${result.created} missing delivery requests, ${result.alreadySynced} already synced, ${result.skippedIneligible} ineligible/cancelled.`,
       });
     } catch (err) {
-      setBanner({ kind: 'error', text: err instanceof Error ? err.message : 'Seeding failed.' });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCreateOrder = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setBanner(null);
-    try {
-      const targetZone = zones[0] || { id: 'zone-chennai-central', name: 'Chennai Central Hub' };
-      const paymentStatus = orderForm.paymentMethod === 'cod' ? 'pending_cod' : 'paid';
-
-      // Validate through backend webhook normalizer first
-      const webhookRes = await fetch('/api/webhooks/order-created', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          orderId: orderForm.orderId,
-          orderNumber: orderForm.orderNumber,
-          paymentMethod: orderForm.paymentMethod,
-          paymentStatus,
-          totalAmount: Number(orderForm.totalAmount),
-          farmerName: orderForm.pickupName,
-          pickupAddress: orderForm.pickupAddress,
-          customerName: orderForm.dropoffName,
-          deliveryAddress: orderForm.dropoffAddress,
-          itemsSummary: orderForm.itemsSummary,
-          zoneId: targetZone.id,
-        }),
-      });
-      if (!webhookRes.ok) {
-        const body = (await webhookRes.json()) as { error?: string };
-        throw new Error(body.error || 'Webhook validation failed.');
-      }
-
-      await createDeliveryJobRecord(actor, {
-        orderId: orderForm.orderId,
-        orderNumber: orderForm.orderNumber,
-        paymentMethod: orderForm.paymentMethod,
-        paymentStatus,
-        zoneId: targetZone.id,
-        zoneName: targetZone.name,
-        pickupName: orderForm.pickupName,
-        pickupAddress: orderForm.pickupAddress,
-        pickupLat: 12.9249,
-        pickupLng: 80.1,
-        dropoffName: orderForm.dropoffName,
-        dropoffAddress: orderForm.dropoffAddress,
-        dropoffLat: 13.0002,
-        dropoffLng: 80.2667,
-        itemsSummary: orderForm.itemsSummary,
-        totalAmount: Number(orderForm.totalAmount),
-        etaMinutes: 40,
-      });
-
       setBanner({
-        kind: 'ok',
-        text: `Ingested & validated ${orderForm.orderNumber} into deliveryJobs/${orderForm.orderId}.`,
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Unable to reconcile confirmed orders.',
       });
-      setOrderForm((prev) => ({
-        ...prev,
-        orderId: `UD-ORD-${Math.floor(1000 + Math.random() * 9000)}`,
-        orderNumber: `UD-${Math.floor(1000 + Math.random() * 9000)}`,
-      }));
-    } catch (err) {
-      setBanner({ kind: 'error', text: err instanceof Error ? err.message : 'Unable to create job.' });
     } finally {
       setBusy(false);
     }
   };
 
   const handleAssignModal = async () => {
-    if (!selectedJob || !assignPartnerId) return;
-    const partner = partners.find((p) => p.uid === assignPartnerId);
-    if (!partner) return;
+    if (!selectedRequest || !assignPartnerId) return;
+    const partner = approvedPartners.find((p) => (p.userId || p.id) === assignPartnerId);
+    if (!partner) {
+      setBanner({ kind: 'error', text: 'Select an approved delivery partner.' });
+      return;
+    }
     setBusy(true);
+    setBanner(null);
     try {
-      await assignPartnerToJob(actor, selectedJob, partner, 'Assigned by Delivery Admin.');
-      setBanner({ kind: 'ok', text: `Assigned ${selectedJob.orderNumber} to ${partner.displayName}.` });
-      setSelectedJob(null);
+      await assignPartnerToRequest(actor, selectedRequest, partner);
+      setBanner({
+        kind: 'ok',
+        text: `Assigned ${selectedRequest.sellerOrderNumber || selectedRequest.orderNumber} to ${partner.fullName}.`,
+      });
+      setSelectedRequest(null);
       setAssignPartnerId('');
     } catch (err) {
       setBanner({ kind: 'error', text: err instanceof Error ? err.message : 'Assignment failed.' });
@@ -256,9 +210,26 @@ export function AdminDashboard({
     }
   };
 
+  const handlePartnerStatus = async (partner: DeliveryPartner, nextStatus: 'approved' | 'rejected' | 'suspended') => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      await updatePartnerVerificationStatus(actor, partner, nextStatus);
+      setBanner({
+        kind: 'ok',
+        text: `Updated ${partner.fullName} verification status to ${VERIFICATION_LABELS[nextStatus]}.`,
+      });
+    } catch (err) {
+      setBanner({ kind: 'error', text: err instanceof Error ? err.message : 'Failed to update partner status.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleCreateZone = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
+    setBanner(null);
     try {
       await createDeliveryZone(actor, {
         name: zoneForm.name,
@@ -269,36 +240,18 @@ export function AdminDashboard({
         radiusKm: Number(zoneForm.radiusKm),
         slaMinutes: Number(zoneForm.slaMinutes),
       });
-      setZoneForm({ ...zoneForm, name: '', hubAddress: '' });
+      setZoneForm({
+        name: '',
+        district: '',
+        hubAddress: '',
+        centerLat: '',
+        centerLng: '',
+        radiusKm: '20',
+        slaMinutes: '60',
+      });
       setBanner({ kind: 'ok', text: 'Delivery zone created.' });
     } catch (err) {
       setBanner({ kind: 'error', text: err instanceof Error ? err.message : 'Failed to create zone.' });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCreatePartner = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const z = zones.find((item) => item.id === partnerForm.zoneId) || zones[0];
-      await createDeliveryPartnerRecord(actor, {
-        ...partnerForm,
-        zoneId: z?.id || 'zone-chennai-central',
-        zoneName: z?.name || 'Chennai Central Hub',
-      });
-      setPartnerForm({
-        displayName: '',
-        email: '',
-        phone: '+91 ',
-        vehicleType: 'ev_van',
-        vehicleNumber: '',
-        zoneId: z?.id || '',
-      });
-      setBanner({ kind: 'ok', text: 'Delivery partner onboarded.' });
-    } catch (err) {
-      setBanner({ kind: 'error', text: err instanceof Error ? err.message : 'Failed to add partner.' });
     } finally {
       setBusy(false);
     }
@@ -321,29 +274,27 @@ export function AdminDashboard({
           <h1 className="text-2xl font-semibold tracking-tight text-[#111816]">Delivery Admin Command</h1>
           <p className="mt-1 text-sm text-[#52605B]">
             Project <span className="font-mono text-xs text-[#111816]">{FIREBASE_PROJECT_ID}</span> ·
-            Database <span className="font-mono text-xs text-[#111816]">{FIRESTORE_DATABASE_ID.slice(0, 18)}…</span>
+            Database <span className="font-mono text-xs text-[#111816]">{FIRESTORE_DATABASE_ID}</span>
           </p>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {jobs.length === 0 && (
-            <Button variant="secondary" disabled={busy} onClick={handleSeedData}>
-              <Plus className="h-4 w-4" />
-              Initialize Sample Data
-            </Button>
-          )}
+          <Button variant="secondary" disabled={busy} onClick={handleReconcile}>
+            <RefreshCw className={`h-4 w-4 ${busy ? 'animate-spin' : ''}`} />
+            Reconcile AgriMart Orders
+          </Button>
         </div>
       </div>
 
-      {/* Interactive segmented section switcher */}
       <div className="inline-flex items-center gap-1 rounded-lg bg-[#EEF1EF] p-1 overflow-x-auto max-w-full">
         {(
           [
             ['overview', 'Overview'],
-            ['orders', 'Orders & Dispatch'],
-            ['fleet', 'Zones & Fleet'],
+            ['orders', `Shipments (${requests.length})`],
+            ['partners', `Partners (${pendingPartners.length} pending)`],
+            ['zones', 'Delivery Zones'],
             ['rbac', 'Roles & Audit'],
-            ['integration', 'Cloud Integration'],
+            ['integration', 'AgriMart Integration'],
           ] as Array<[AdminTab, string]>
         ).map(([key, label]) => (
           <button
@@ -375,31 +326,33 @@ export function AdminDashboard({
 
       {tab === 'overview' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-2 lg:grid-cols-4 border border-[#E0E5E2] rounded-xl bg-white divide-y lg:divide-y-0 lg:divide-x divide-[#E0E5E2]">
+          <div className="grid grid-cols-2 lg:grid-cols-5 border border-[#E0E5E2] rounded-xl bg-white divide-y lg:divide-y-0 lg:divide-x divide-[#E0E5E2]">
             <div className="p-5">
               <p className="text-xs text-[#52605B]">Total Jobs</p>
-              <p className="mt-1 font-mono text-2xl font-semibold text-[#111816] tabular-nums">{jobs.length}</p>
+              <p className="mt-1 font-mono text-2xl font-semibold text-[#111816] tabular-nums">{requests.length}</p>
             </div>
             <div className="p-5">
               <p className="text-xs text-[#52605B]">Pending Assignment</p>
               <p className="mt-1 font-mono text-2xl font-semibold text-amber-700 tabular-nums">
-                {jobs.filter((j) => j.status === 'pending_assignment').length}
+                {requests.filter((r) => r.status === 'pending' || r.status === 'order_confirmed').length}
               </p>
             </div>
             <div className="p-5">
               <p className="text-xs text-[#52605B]">Active Partners</p>
               <p className="mt-1 font-mono text-2xl font-semibold text-[#1B5E3F] tabular-nums">
-                {partners.filter((p) => p.active).length}
+                {approvedPartners.length}
               </p>
             </div>
             <div className="p-5">
-              <p className="text-xs text-[#52605B]">Delivered Value</p>
+              <p className="text-xs text-[#52605B]">Completed Deliveries</p>
+              <p className="mt-1 font-mono text-2xl font-semibold text-emerald-700 tabular-nums">
+                {completedDeliveries.length}
+              </p>
+            </div>
+            <div className="p-5 col-span-2 lg:col-span-1">
+              <p className="text-xs text-[#52605B]">Delivered Order Value</p>
               <p className="mt-1 font-mono text-2xl font-semibold text-[#111816] tabular-nums">
-                {formatINR(
-                  jobs
-                    .filter((j) => j.status === 'delivered')
-                    .reduce((sum, j) => sum + j.totalAmount, 0),
-                )}
+                {formatINR(deliveredOrderValue)}
               </p>
             </div>
           </div>
@@ -408,19 +361,19 @@ export function AdminDashboard({
             <div className="lg:col-span-7">
               <LiveDispatchMap
                 zones={zones}
-                jobs={jobs}
+                requests={requests}
                 locations={locations}
-                heightClassName="h-[380px]"
+                heightClassName="h-[360px]"
               />
             </div>
 
             <div className="lg:col-span-5 rounded-xl border border-[#E0E5E2] bg-white p-5 flex flex-col">
-              <h2 className="text-sm font-semibold text-[#111816]">Jobs by Delivery Stage</h2>
+              <h2 className="text-sm font-semibold text-[#111816]">Delivery Status Distribution</h2>
               <div className="mt-4 flex-1 min-h-[260px]">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={statusChartData} margin={{ top: 8, right: 8, left: -24, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#EEF1EF" vertical={false} />
-                    <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#52605B' }} axisLine={false} tickLine={false} />
+                    <XAxis dataKey="name" tick={{ fontSize: 10, fill: '#52605B' }} axisLine={false} tickLine={false} />
                     <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#52605B' }} axisLine={false} tickLine={false} />
                     <Tooltip
                       contentStyle={{
@@ -441,14 +394,14 @@ export function AdminDashboard({
             <div className="border-b border-[#E0E5E2] px-4 py-3 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Bell className="h-4 w-4 text-[#1B5E3F]" />
-                <h2 className="text-sm font-semibold text-[#111816]">Operational Notifications</h2>
+                <h2 className="text-sm font-semibold text-[#111816]">Real-Time Notifications</h2>
               </div>
               <span className="font-mono text-xs text-[#52605B] tabular-nums">
                 {notifications.filter((n) => !n.read).length} unread
               </span>
             </div>
             <div className="divide-y divide-[#EEF1EF]">
-              {notifications.slice(0, 6).map((n) => (
+              {notifications.slice(0, 8).map((n) => (
                 <div key={n.id} className="px-4 py-3 flex items-start justify-between gap-4 text-xs">
                   <div>
                     <p className={`font-medium ${n.read ? 'text-[#52605B]' : 'text-[#111816]'}`}>{n.title}</p>
@@ -469,7 +422,7 @@ export function AdminDashboard({
                 </div>
               ))}
               {notifications.length === 0 && (
-                <p className="p-4 text-xs text-[#52605B]">No notifications yet.</p>
+                <p className="p-5 text-xs text-[#52605B]">No notifications recorded yet.</p>
               )}
             </div>
           </div>
@@ -477,351 +430,327 @@ export function AdminDashboard({
       )}
 
       {tab === 'orders' && (
-        <div className="grid gap-6 lg:grid-cols-12">
-          <div className="lg:col-span-8 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-              <div className="relative flex-1">
-                <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#7A8782]" />
-                <Input
-                  className="pl-9"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search order ID, farmer, or customer…"
-                />
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#7A8782]" />
+              <Input
+                className="pl-9"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search order ID, shipment ID, farmer, or customer…"
+              />
+            </div>
+            <div className="sm:w-52">
+              <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                <option value="all">All Delivery Statuses</option>
+                <option value="order_confirmed">{DELIVERY_STATUS_LABELS.order_confirmed}</option>
+                <option value="pending">{DELIVERY_STATUS_LABELS.pending}</option>
+                <option value="partner_assigned">{DELIVERY_STATUS_LABELS.partner_assigned}</option>
+                <option value="accepted">{DELIVERY_STATUS_LABELS.accepted}</option>
+                <option value="picked_up">{DELIVERY_STATUS_LABELS.picked_up}</option>
+                <option value="out_for_delivery">{DELIVERY_STATUS_LABELS.out_for_delivery}</option>
+                <option value="delivered">{DELIVERY_STATUS_LABELS.delivered}</option>
+                <option value="cancelled">{DELIVERY_STATUS_LABELS.cancelled}</option>
+              </Select>
+            </div>
+          </div>
+
+          {selectedRequest && (
+            <div className="rounded-xl border border-[#1B5E3F]/40 bg-[#EAF3EE]/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs">
+                <p className="font-semibold text-[#111816]">
+                  Assign approved partner for {selectedRequest.orderNumber} ({selectedRequest.sellerOrderNumber})
+                </p>
+                <p className="text-[#52605B]">
+                  {selectedRequest.storeName} → {selectedRequest.customerName}
+                </p>
               </div>
-              <div className="sm:w-48">
-                <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-                  <option value="all">All Statuses</option>
-                  {Object.entries(JOB_STATUS_LABELS).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
+              <div className="flex items-center gap-2 flex-wrap">
+                <Select
+                  className="w-60"
+                  value={assignPartnerId}
+                  onChange={(e) => setAssignPartnerId(e.target.value)}
+                >
+                  <option value="">Select approved partner…</option>
+                  {approvedPartners.map((p) => (
+                    <option key={p.userId} value={p.userId}>
+                      {p.fullName} ({p.phone || p.serviceArea || 'Approved'})
                     </option>
                   ))}
                 </Select>
+                <Button size="sm" disabled={busy || !assignPartnerId} onClick={handleAssignModal}>
+                  Confirm
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setSelectedRequest(null)}>
+                  Cancel
+                </Button>
               </div>
             </div>
+          )}
 
-            <div className="rounded-xl border border-[#E0E5E2] bg-white overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-[#F8FAF9] text-[#52605B] border-b border-[#E0E5E2]">
-                    <tr>
-                      <th className="px-4 py-2.5 font-medium">Order ID</th>
-                      <th className="px-4 py-2.5 font-medium">Pickup → Drop-off</th>
-                      <th className="px-4 py-2.5 font-medium">Payment</th>
-                      <th className="px-4 py-2.5 font-medium">Partner</th>
-                      <th className="px-4 py-2.5 font-medium">Status</th>
-                      <th className="px-4 py-2.5 font-medium text-right">Action</th>
+          <div className="rounded-xl border border-[#E0E5E2] bg-white overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#F8FAF9] text-[#52605B] border-b border-[#E0E5E2]">
+                  <tr>
+                    <th className="px-4 py-2.5 font-medium">Order / Shipment</th>
+                    <th className="px-4 py-2.5 font-medium">Farmer Pickup</th>
+                    <th className="px-4 py-2.5 font-medium">Customer Delivery</th>
+                    <th className="px-4 py-2.5 font-medium">Products</th>
+                    <th className="px-4 py-2.5 font-medium">Amount &amp; Payment</th>
+                    <th className="px-4 py-2.5 font-medium">Partner</th>
+                    <th className="px-4 py-2.5 font-medium">Delivery Status</th>
+                    <th className="px-4 py-2.5 font-medium text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EEF1EF]">
+                  {filteredRequests.map((req) => (
+                    <tr key={req.id} className="hover:bg-[#F8FAF9] align-top">
+                      <td className="px-4 py-3 font-mono whitespace-nowrap">
+                        <p className="font-semibold text-[#111816]">{req.orderNumber || req.orderId}</p>
+                        <p className="text-[11px] text-[#52605B]">{req.sellerOrderNumber || req.sellerOrderId}</p>
+                        {req.shipmentId && <p className="text-[10px] text-[#7A8782]">{req.shipmentId}</p>}
+                      </td>
+                      <td className="px-4 py-3 max-w-[190px]">
+                        <p className="font-medium text-[#111816]">{req.storeName || '—'}</p>
+                        <p className="text-[11px] text-[#52605B]">{formatAddress(req.pickupAddress)}</p>
+                      </td>
+                      <td className="px-4 py-3 max-w-[190px]">
+                        <p className="font-medium text-[#111816]">{req.customerName || '—'}</p>
+                        <p className="text-[11px] text-[#52605B]">{formatAddress(req.deliveryAddress)}</p>
+                      </td>
+                      <td className="px-4 py-3 text-[#52605B] max-w-[200px]">
+                        {formatItemsSummary(req.items)}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <p className="font-mono font-semibold text-[#111816] tabular-nums">
+                          {formatINR(req.orderTotal)}
+                        </p>
+                        <p className="text-[11px] text-[#52605B] uppercase">
+                          {req.paymentMethod} · {req.paymentStatus}
+                        </p>
+                      </td>
+                      <td className="px-4 py-3 text-[#111816] whitespace-nowrap">
+                        {req.assignedPartnerName || 'Unassigned'}
+                      </td>
+                      <td className={`px-4 py-3 font-medium whitespace-nowrap ${getStatusTextColor(req.status)}`}>
+                        {getStatusLabel(req.status)}
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        {req.status !== 'delivered' && req.status !== 'cancelled' && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={approvedPartners.length === 0}
+                            onClick={() => {
+                              setSelectedRequest(req);
+                              setAssignPartnerId(req.assignedPartnerId || approvedPartners[0]?.userId || '');
+                            }}
+                          >
+                            {req.assignedPartnerId ? 'Reassign' : 'Assign'}
+                          </Button>
+                        )}
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#EEF1EF]">
-                    {filteredJobs.map((job) => (
-                      <tr key={job.orderId} className="hover:bg-[#F8FAF9]">
-                        <td className="px-4 py-3 font-mono font-semibold text-[#111816]">{job.orderNumber}</td>
-                        <td className="px-4 py-3 text-[#52605B] max-w-[200px] truncate">
-                          {job.pickupName} → {job.dropoffName}
-                        </td>
-                        <td className="px-4 py-3 font-mono text-[#111816] tabular-nums">
-                          {formatINR(job.totalAmount)} · {job.paymentMethod.toUpperCase()}
-                        </td>
-                        <td className="px-4 py-3 text-[#111816]">{job.assignedPartnerName || 'Unassigned'}</td>
-                        <td className={`px-4 py-3 font-medium ${JOB_STATUS_TEXT_COLOR[job.status]}`}>
-                          {JOB_STATUS_LABELS[job.status]}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          {job.status !== 'delivered' && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              onClick={() => {
-                                setSelectedJob(job);
-                                setAssignPartnerId(job.assignedPartnerId || partners[0]?.uid || '');
-                              }}
-                            >
-                              Assign
-                            </Button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              {filteredJobs.length === 0 && (
-                <div className="p-8 text-center text-xs text-[#52605B]">
-                  No delivery jobs match the current filter.
-                </div>
-              )}
+                  ))}
+                </tbody>
+              </table>
             </div>
-
-            {selectedJob && (
-              <div className="rounded-xl border border-[#1B5E3F]/40 bg-[#EAF3EE]/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="text-xs">
-                  <p className="font-semibold text-[#111816]">Assign partner for {selectedJob.orderNumber}</p>
-                  <p className="text-[#52605B]">{selectedJob.pickupName} → {selectedJob.dropoffName}</p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Select
-                    className="w-52"
-                    value={assignPartnerId}
-                    onChange={(e) => setAssignPartnerId(e.target.value)}
-                  >
-                    <option value="">Select partner…</option>
-                    {partners.map((p) => (
-                      <option key={p.uid} value={p.uid}>
-                        {p.displayName} ({p.availability})
-                      </option>
-                    ))}
-                  </Select>
-                  <Button size="sm" disabled={busy || !assignPartnerId} onClick={handleAssignModal}>
-                    Confirm
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => setSelectedJob(null)}>
-                    Cancel
-                  </Button>
-                </div>
+            {filteredRequests.length === 0 && (
+              <div className="p-10 text-center space-y-2">
+                <p className="text-sm font-medium text-[#111816]">No real delivery requests found</p>
+                <p className="text-xs text-[#52605B]">
+                  New confirmed AgriMart orders appear here automatically. Click &ldquo;Reconcile AgriMart Orders&rdquo; above
+                  to import any confirmed seller orders missing a delivery request.
+                </p>
               </div>
             )}
           </div>
-
-          <form
-            onSubmit={handleCreateOrder}
-            className="lg:col-span-4 rounded-xl border border-[#E0E5E2] bg-white p-5 space-y-3 self-start"
-          >
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#111816]">
-              <Webhook className="h-4 w-4 text-[#1B5E3F]" />
-              <span>Simulate E-Commerce Order</span>
-            </div>
-            <p className="text-xs text-[#52605B]">
-              Passes through <span className="font-mono">/api/webhooks/order-created</span> validation before writing an idempotent delivery job.
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              <Input
-                value={orderForm.orderId}
-                onChange={(e) => setOrderForm({ ...orderForm, orderId: e.target.value })}
-                placeholder="Order ID"
-                required
-              />
-              <Input
-                value={orderForm.orderNumber}
-                onChange={(e) => setOrderForm({ ...orderForm, orderNumber: e.target.value })}
-                placeholder="Order No."
-                required
-              />
-            </div>
-            <Select
-              value={orderForm.paymentMethod}
-              onChange={(e) =>
-                setOrderForm({
-                  ...orderForm,
-                  paymentMethod: e.target.value as 'prepaid' | 'upi' | 'card' | 'cod',
-                })
-              }
-            >
-              <option value="upi">UPI (Paid)</option>
-              <option value="prepaid">Prepaid (Paid)</option>
-              <option value="card">Card (Paid)</option>
-              <option value="cod">Cash on Delivery</option>
-            </Select>
-            <Input
-              value={orderForm.pickupName}
-              onChange={(e) => setOrderForm({ ...orderForm, pickupName: e.target.value })}
-              placeholder="Farmer / Pickup Name"
-              required
-            />
-            <Input
-              value={orderForm.dropoffName}
-              onChange={(e) => setOrderForm({ ...orderForm, dropoffName: e.target.value })}
-              placeholder="Customer Name"
-              required
-            />
-            <Input
-              value={orderForm.itemsSummary}
-              onChange={(e) => setOrderForm({ ...orderForm, itemsSummary: e.target.value })}
-              placeholder="Items summary"
-              required
-            />
-            <Input
-              type="number"
-              min="1"
-              value={orderForm.totalAmount}
-              onChange={(e) => setOrderForm({ ...orderForm, totalAmount: e.target.value })}
-              placeholder="Total INR"
-              required
-            />
-            <Button type="submit" className="w-full" disabled={busy}>
-              Validate & Create Job
-            </Button>
-          </form>
         </div>
       )}
 
-      {tab === 'fleet' && (
-        <div className="grid gap-6 lg:grid-cols-2">
-          <div className="space-y-4">
-            <div className="rounded-xl border border-[#E0E5E2] bg-white overflow-hidden">
-              <div className="border-b border-[#E0E5E2] px-4 py-3">
-                <h2 className="text-sm font-semibold text-[#111816]">Delivery Zones</h2>
-              </div>
-              <div className="divide-y divide-[#EEF1EF]">
-                {zones.map((z) => (
-                  <div key={z.id} className="px-4 py-3 flex items-baseline justify-between gap-4 text-xs">
-                    <div>
-                      <p className="font-medium text-[#111816]">{z.name}</p>
-                      <p className="text-[#52605B]">{z.hubAddress}</p>
-                    </div>
-                    <span className="font-mono text-[#52605B] whitespace-nowrap tabular-nums">
-                      {z.radiusKm} km · {z.slaMinutes}m
-                    </span>
-                  </div>
-                ))}
-              </div>
+      {tab === 'partners' && (
+        <div className="rounded-xl border border-[#E0E5E2] bg-white overflow-hidden">
+          <div className="border-b border-[#E0E5E2] px-4 py-3 flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-[#111816]">Registered Delivery Partners</h2>
+              <p className="text-xs text-[#52605B]">
+                Only genuine Firestore records synced with AgriMart&apos;s Admin Dashboard.
+              </p>
             </div>
+            <span className="font-mono text-xs text-[#52605B] tabular-nums">
+              {approvedPartners.length} approved · {pendingPartners.length} pending
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#F8FAF9] text-[#52605B] border-b border-[#E0E5E2]">
+                <tr>
+                  <th className="px-4 py-2.5 font-medium">Partner</th>
+                  <th className="px-4 py-2.5 font-medium">Contact</th>
+                  <th className="px-4 py-2.5 font-medium">Vehicle</th>
+                  <th className="px-4 py-2.5 font-medium">Service Area</th>
+                  <th className="px-4 py-2.5 font-medium">Status</th>
+                  <th className="px-4 py-2.5 font-medium text-right">Approval Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#EEF1EF]">
+                {partners.map((p) => (
+                  <tr key={p.id || p.userId} className="hover:bg-[#F8FAF9]">
+                    <td className="px-4 py-3">
+                      <p className="font-medium text-[#111816]">{p.fullName}</p>
+                      <p className="font-mono text-[11px] text-[#7A8782]">{p.userId}</p>
+                    </td>
+                    <td className="px-4 py-3 text-[#52605B]">
+                      <p>{p.phone || '—'}</p>
+                      {p.email && <p className="text-[11px]">{p.email}</p>}
+                    </td>
+                    <td className="px-4 py-3 text-[#52605B]">
+                      {p.vehicleType ? VEHICLE_LABELS[p.vehicleType] || p.vehicleType : '—'}
+                      {p.vehicleNumber ? ` · ${p.vehicleNumber}` : ''}
+                    </td>
+                    <td className="px-4 py-3 text-[#52605B]">{p.serviceArea || p.zoneName || '—'}</td>
+                    <td className={`px-4 py-3 font-medium ${VERIFICATION_TEXT_COLOR[p.verificationStatus] || 'text-[#52605B]'}`}>
+                      {VERIFICATION_LABELS[p.verificationStatus] || p.verificationStatus}
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
+                      {p.verificationStatus !== 'approved' && (
+                        <Button
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => handlePartnerStatus(p, 'approved')}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Approve
+                        </Button>
+                      )}
+                      {p.verificationStatus === 'pending' && (
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={busy}
+                          onClick={() => handlePartnerStatus(p, 'rejected')}
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          Reject
+                        </Button>
+                      )}
+                      {p.verificationStatus === 'approved' && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={busy}
+                          onClick={() => handlePartnerStatus(p, 'suspended')}
+                        >
+                          Suspend
+                        </Button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {partners.length === 0 && (
+            <div className="p-10 text-center space-y-1">
+              <p className="text-sm font-medium text-[#111816]">No registered delivery partners yet</p>
+              <p className="text-xs text-[#52605B]">
+                Delivery partners register via the &ldquo;Register Partner&rdquo; tab on the sign-in screen and appear here for approval.
+              </p>
+            </div>
+          )}
+        </div>
+      )}
 
-            <form onSubmit={handleCreateZone} className="rounded-xl border border-[#E0E5E2] bg-white p-5 space-y-3">
-              <h3 className="text-sm font-semibold text-[#111816]">Add Delivery Zone</h3>
-              <div className="grid grid-cols-2 gap-2">
-                <Input
-                  value={zoneForm.name}
-                  onChange={(e) => setZoneForm({ ...zoneForm, name: e.target.value })}
-                  placeholder="Zone name"
-                  required
-                />
-                <Input
-                  value={zoneForm.district}
-                  onChange={(e) => setZoneForm({ ...zoneForm, district: e.target.value })}
-                  placeholder="District"
-                  required
-                />
-              </div>
+      {tab === 'zones' && (
+        <div className="grid gap-6 lg:grid-cols-2">
+          <div className="rounded-xl border border-[#E0E5E2] bg-white overflow-hidden">
+            <div className="border-b border-[#E0E5E2] px-4 py-3">
+              <h2 className="text-sm font-semibold text-[#111816]">Delivery Zones (Optional)</h2>
+            </div>
+            <div className="divide-y divide-[#EEF1EF]">
+              {zones.map((z) => (
+                <div key={z.id} className="px-4 py-3 flex items-baseline justify-between gap-4 text-xs">
+                  <div>
+                    <p className="font-medium text-[#111816]">{z.name}</p>
+                    <p className="text-[#52605B]">{z.hubAddress}</p>
+                  </div>
+                  <span className="font-mono text-[#52605B] whitespace-nowrap tabular-nums">
+                    {z.radiusKm} km · {z.slaMinutes}m
+                  </span>
+                </div>
+              ))}
+              {zones.length === 0 && (
+                <p className="p-5 text-xs text-[#52605B]">No delivery zones configured yet.</p>
+              )}
+            </div>
+          </div>
+
+          <form onSubmit={handleCreateZone} className="rounded-xl border border-[#E0E5E2] bg-white p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-[#111816]">Add Delivery Zone</h3>
+            <div className="grid grid-cols-2 gap-2">
               <Input
-                value={zoneForm.hubAddress}
-                onChange={(e) => setZoneForm({ ...zoneForm, hubAddress: e.target.value })}
-                placeholder="Cold-chain hub address"
+                value={zoneForm.name}
+                onChange={(e) => setZoneForm({ ...zoneForm, name: e.target.value })}
+                placeholder="Zone name"
                 required
               />
-              <div className="grid grid-cols-2 gap-2">
-                <Input
-                  type="number"
-                  step="any"
-                  value={zoneForm.centerLat}
-                  onChange={(e) => setZoneForm({ ...zoneForm, centerLat: e.target.value })}
-                  placeholder="Latitude"
-                  required
-                />
-                <Input
-                  type="number"
-                  step="any"
-                  value={zoneForm.centerLng}
-                  onChange={(e) => setZoneForm({ ...zoneForm, centerLng: e.target.value })}
-                  placeholder="Longitude"
-                  required
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <Input
-                  type="number"
-                  min="1"
-                  max="200"
-                  value={zoneForm.radiusKm}
-                  onChange={(e) => setZoneForm({ ...zoneForm, radiusKm: e.target.value })}
-                  placeholder="Radius (km)"
-                  required
-                />
-                <Input
-                  type="number"
-                  min="15"
-                  max="1440"
-                  value={zoneForm.slaMinutes}
-                  onChange={(e) => setZoneForm({ ...zoneForm, slaMinutes: e.target.value })}
-                  placeholder="SLA (min)"
-                  required
-                />
-              </div>
-              <Button type="submit" disabled={busy}>
-                Save Zone
-              </Button>
-            </form>
-          </div>
-
-          <div className="space-y-4">
-            <div className="rounded-xl border border-[#E0E5E2] bg-white overflow-hidden">
-              <div className="border-b border-[#E0E5E2] px-4 py-3">
-                <h2 className="text-sm font-semibold text-[#111816]">Fleet Partners</h2>
-              </div>
-              <div className="divide-y divide-[#EEF1EF]">
-                {partners.map((p) => (
-                  <div key={p.uid} className="px-4 py-3 flex items-baseline justify-between gap-4 text-xs">
-                    <div>
-                      <p className="font-medium text-[#111816]">{p.displayName}</p>
-                      <p className="text-[#52605B]">
-                        {VEHICLE_LABELS[p.vehicleType]} · {p.vehicleNumber} · {p.zoneName || p.zoneId}
-                      </p>
-                    </div>
-                    <span className="font-mono text-[#52605B] capitalize tabular-nums">
-                      {p.availability} · {p.completedDeliveries} done
-                    </span>
-                  </div>
-                ))}
-              </div>
+              <Input
+                value={zoneForm.district}
+                onChange={(e) => setZoneForm({ ...zoneForm, district: e.target.value })}
+                placeholder="District"
+                required
+              />
             </div>
-
-            <form onSubmit={handleCreatePartner} className="rounded-xl border border-[#E0E5E2] bg-white p-5 space-y-3">
-              <h3 className="text-sm font-semibold text-[#111816]">Onboard Delivery Partner</h3>
-              <div className="grid grid-cols-2 gap-2">
-                <Input
-                  value={partnerForm.displayName}
-                  onChange={(e) => setPartnerForm({ ...partnerForm, displayName: e.target.value })}
-                  placeholder="Full name"
-                  required
-                />
-                <Input
-                  type="email"
-                  value={partnerForm.email}
-                  onChange={(e) => setPartnerForm({ ...partnerForm, email: e.target.value })}
-                  placeholder="Email address"
-                  required
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <Input
-                  value={partnerForm.phone}
-                  onChange={(e) => setPartnerForm({ ...partnerForm, phone: e.target.value })}
-                  placeholder="Phone"
-                />
-                <Input
-                  value={partnerForm.vehicleNumber}
-                  onChange={(e) => setPartnerForm({ ...partnerForm, vehicleNumber: e.target.value })}
-                  placeholder="TN 09 EV 1234"
-                  required
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <Select
-                  value={partnerForm.vehicleType}
-                  onChange={(e) => setPartnerForm({ ...partnerForm, vehicleType: e.target.value as VehicleType })}
-                >
-                  <option value="ev_van">EV Cargo Van</option>
-                  <option value="cold_van">Cold-Chain Van</option>
-                  <option value="mini_truck">Mini Truck</option>
-                  <option value="ev_scooter">EV Scooter</option>
-                </Select>
-                <Select
-                  value={partnerForm.zoneId}
-                  onChange={(e) => setPartnerForm({ ...partnerForm, zoneId: e.target.value })}
-                >
-                  {zones.map((z) => (
-                    <option key={z.id} value={z.id}>
-                      {z.name}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <Button type="submit" disabled={busy}>
-                Add Partner
-              </Button>
-            </form>
-          </div>
+            <Input
+              value={zoneForm.hubAddress}
+              onChange={(e) => setZoneForm({ ...zoneForm, hubAddress: e.target.value })}
+              placeholder="Hub address"
+              required
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <Input
+                type="number"
+                step="any"
+                value={zoneForm.centerLat}
+                onChange={(e) => setZoneForm({ ...zoneForm, centerLat: e.target.value })}
+                placeholder="Latitude"
+                required
+              />
+              <Input
+                type="number"
+                step="any"
+                value={zoneForm.centerLng}
+                onChange={(e) => setZoneForm({ ...zoneForm, centerLng: e.target.value })}
+                placeholder="Longitude"
+                required
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <Input
+                type="number"
+                min="1"
+                max="200"
+                value={zoneForm.radiusKm}
+                onChange={(e) => setZoneForm({ ...zoneForm, radiusKm: e.target.value })}
+                placeholder="Radius (km)"
+                required
+              />
+              <Input
+                type="number"
+                min="15"
+                max="1440"
+                value={zoneForm.slaMinutes}
+                onChange={(e) => setZoneForm({ ...zoneForm, slaMinutes: e.target.value })}
+                placeholder="SLA (min)"
+                required
+              />
+            </div>
+            <Button type="submit" disabled={busy}>
+              Save Zone
+            </Button>
+          </form>
         </div>
       )}
 
@@ -845,10 +774,12 @@ export function AdminDashboard({
                   {users.map((u) => (
                     <tr key={u.uid}>
                       <td className="px-4 py-3">
-                        <p className="font-medium text-[#111816]">{u.displayName}</p>
+                        <p className="font-medium text-[#111816]">{getUserDisplayName(u)}</p>
                         <p className="text-[#52605B]">{u.email}</p>
                       </td>
-                      <td className="px-4 py-3 font-medium text-[#1B5E3F]">{ROLE_LABELS[u.role]}</td>
+                      <td className="px-4 py-3 font-medium text-[#1B5E3F]">
+                        {ROLE_LABELS[u.role] || u.role}
+                      </td>
                       <td className="px-4 py-3 text-right">
                         <Select
                           className="w-44 inline-block"
@@ -860,16 +791,19 @@ export function AdminDashboard({
                             updateUserRoleByAdmin(actor, u, nextRole)
                               .then(() => setBanner({ kind: 'ok', text: `Updated role for ${u.email}.` }))
                               .catch((err: unknown) =>
-                                setBanner({ kind: 'error', text: err instanceof Error ? err.message : 'Role update failed.' }),
+                                setBanner({
+                                  kind: 'error',
+                                  text: err instanceof Error ? err.message : 'Role update failed.',
+                                }),
                               )
                               .finally(() => setBusy(false));
                           }}
                         >
-                          {Object.entries(ROLE_LABELS).map(([k, v]) => (
-                            <option key={k} value={k}>
-                              {v}
-                            </option>
-                          ))}
+                          <option value="admin">Admin</option>
+                          <option value="delivery_manager">Delivery Manager</option>
+                          <option value="delivery">Delivery Partner</option>
+                          <option value="farmer">Farmer</option>
+                          <option value="customer">Customer</option>
                         </Select>
                       </td>
                     </tr>
@@ -877,11 +811,14 @@ export function AdminDashboard({
                 </tbody>
               </table>
             </div>
+            {users.length === 0 && (
+              <p className="p-5 text-xs text-[#52605B]">No users loaded.</p>
+            )}
           </div>
 
           <div className="lg:col-span-5 rounded-xl border border-[#E0E5E2] bg-white overflow-hidden">
             <div className="border-b border-[#E0E5E2] px-4 py-3">
-              <h2 className="text-sm font-semibold text-[#111816]">Security Audit Logs</h2>
+              <h2 className="text-sm font-semibold text-[#111816]">Audit Logs</h2>
             </div>
             <div className="divide-y divide-[#EEF1EF] max-h-[420px] overflow-y-auto">
               {auditLogs.map((log) => (
@@ -890,7 +827,7 @@ export function AdminDashboard({
                     <span className="font-mono font-semibold text-[#111816]">{log.action}</span>
                     <span className="font-mono text-[#7A8782] tabular-nums">{formatTimestamp(log.createdAt)}</span>
                   </div>
-                  <p className="text-[#52605B]">{log.details || `${log.targetType}/${log.targetId}`}</p>
+                  <p className="text-[#52605B]">{log.summary || `${log.entityType}/${log.entityId}`}</p>
                 </div>
               ))}
               {auditLogs.length === 0 && (
@@ -906,12 +843,10 @@ export function AdminDashboard({
           <div className="rounded-xl border border-[#E0E5E2] bg-white p-5">
             <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
               <div>
-                <h2 className="text-base font-semibold text-[#111816]">
-                  Production Uzhavan Direct Integration Kit
-                </h2>
+                <h2 className="text-base font-semibold text-[#111816]">AgriMart Shared Integration Artifacts</h2>
                 <p className="mt-1 text-xs text-[#52605B]">
-                  Deploy these standalone artifacts to connect your live E-Commerce Firebase project (
-                  <span className="font-mono">uzhavan-direct-psi.vercel.app</span>) without modifying existing customer or farmer collections.
+                  Review and deploy these artifacts to project <span className="font-mono">{FIREBASE_PROJECT_ID}</span>{' '}
+                  (database <span className="font-mono">{FIRESTORE_DATABASE_ID}</span>, region <span className="font-mono">asia-south1</span>).
                 </p>
               </div>
               {artifacts && (
@@ -938,10 +873,10 @@ export function AdminDashboard({
             <div className="mt-4 flex flex-wrap gap-1 rounded-lg bg-[#EEF1EF] p-1">
               {(
                 [
-                  ['cloudFunctions', 'functions/src/index.ts'],
-                  ['trackingWidget', 'CustomerTrackingWidget.tsx'],
                   ['firestoreRules', 'firestore.rules'],
+                  ['cloudFunctions', 'functions/src/index.ts'],
                   ['firestoreIndexes', 'firestore.indexes.json'],
+                  ['trackingWidget', 'CustomerTrackingWidget.tsx'],
                   ['vercelConfig', 'vercel.json'],
                 ] as Array<[keyof IntegrationArtifacts, string]>
               ).map(([key, label]) => (
@@ -973,7 +908,7 @@ export function AdminDashboard({
 
           <div className="rounded-xl border border-[#E0E5E2] bg-white overflow-hidden">
             <div className="border-b border-[#E0E5E2] px-4 py-3">
-              <h3 className="text-sm font-semibold text-[#111816]">Recent Webhook & Order Sync Events</h3>
+              <h3 className="text-sm font-semibold text-[#111816]">Recent Sync Events</h3>
             </div>
             <div className="divide-y divide-[#EEF1EF]">
               {syncEvents.map((ev) => (
@@ -991,9 +926,7 @@ export function AdminDashboard({
                 </div>
               ))}
               {syncEvents.length === 0 && (
-                <p className="p-4 text-xs text-[#52605B]">
-                  No webhook sync events yet in this server session. Create or update an order to test sync.
-                </p>
+                <p className="p-4 text-xs text-[#52605B]">No webhook sync events recorded in this session.</p>
               )}
             </div>
           </div>

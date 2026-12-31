@@ -11,8 +11,8 @@ import {
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
 import { MapPin, Navigation, Store, Truck } from 'lucide-react';
-import type { DeliveryJob, DeliveryLocation, DeliveryZone } from '../types/delivery';
-import { JOB_STATUS_LABELS } from '../lib/utils';
+import type { DeliveryLocation, DeliveryRequest, DeliveryZone } from '../types/delivery';
+import { extractCoords, formatAddress, getStatusLabel } from '../lib/utils';
 
 type ComputeRoutesPromise = ReturnType<typeof google.maps.routes.Route.computeRoutes>;
 
@@ -161,27 +161,30 @@ function PinMarker({
 
 interface LiveDispatchMapProps {
   zones?: DeliveryZone[];
-  jobs?: DeliveryJob[];
+  requests?: DeliveryRequest[];
   locations?: DeliveryLocation[];
-  selectedJob?: DeliveryJob | null;
+  selectedRequest?: DeliveryRequest | null;
   heightClassName?: string;
 }
 
 export function LiveDispatchMap({
   zones = [],
-  jobs = [],
+  requests = [],
   locations = [],
-  selectedJob = null,
+  selectedRequest = null,
   heightClassName = 'h-[400px]',
 }: LiveDispatchMapProps) {
   const apiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
 
-  const focusJob = selectedJob || jobs.find((j) => j.status === 'out_for_delivery') || jobs[0] || null;
-  const center = focusJob
-    ? { lat: (focusJob.pickupLat + focusJob.dropoffLat) / 2, lng: (focusJob.pickupLng + focusJob.dropoffLng) / 2 }
-    : zones[0]
-      ? { lat: zones[0].centerLat, lng: zones[0].centerLng }
-      : { lat: 13.0694, lng: 80.1948 };
+  const focusRequest =
+    selectedRequest || requests.find((r) => r.status === 'out_for_delivery') || requests[0] || null;
+
+  const pickupCoords = focusRequest ? extractCoords(focusRequest.pickupAddress) : null;
+  const dropoffCoords = focusRequest ? extractCoords(focusRequest.deliveryAddress) : null;
+
+  const hasRenderablePoint = Boolean(
+    pickupCoords || dropoffCoords || locations.length > 0 || zones.length > 0,
+  );
 
   if (!apiKey) {
     return (
@@ -189,13 +192,37 @@ export function LiveDispatchMap({
         className={`${heightClassName} w-full rounded-xl border border-[#E0E5E2] bg-[#EEF1EF] flex flex-col items-center justify-center p-6 text-center`}
       >
         <Navigation className="h-6 w-6 text-[#1B5E3F]" />
-        <p className="mt-2 text-sm font-medium text-[#111816]">Google Maps API key not configured</p>
+        <p className="mt-2 text-sm font-medium text-[#111816]">Optional map view</p>
         <p className="mt-1 max-w-sm text-xs text-[#52605B]">
-          Set VITE_GOOGLE_MAPS_API_KEY to display live fleet markers, route polylines, and delivery zones.
+          Order management, partner approvals, and status tracking work without Google Maps. Add{' '}
+          <span className="font-mono">VITE_GOOGLE_MAPS_API_KEY</span> to enable live map routes.
         </p>
       </div>
     );
   }
+
+  if (!hasRenderablePoint) {
+    return (
+      <div
+        className={`${heightClassName} w-full rounded-xl border border-[#E0E5E2] bg-[#F8FAF9] flex flex-col items-center justify-center p-6 text-center`}
+      >
+        <MapPin className="h-6 w-6 text-[#7A8782]" />
+        <p className="mt-2 text-sm font-medium text-[#111816]">No live GPS coordinates yet</p>
+        <p className="mt-1 max-w-sm text-xs text-[#52605B]">
+          Live pins appear automatically once a partner publishes GPS telemetry or delivery zones are added.
+        </p>
+      </div>
+    );
+  }
+
+  const center =
+    pickupCoords && dropoffCoords
+      ? { lat: (pickupCoords.lat + dropoffCoords.lat) / 2, lng: (pickupCoords.lng + dropoffCoords.lng) / 2 }
+      : locations[0]
+        ? { lat: locations[0].lat, lng: locations[0].lng }
+        : zones[0]
+          ? { lat: zones[0].centerLat, lng: zones[0].centerLng }
+          : pickupCoords || dropoffCoords!;
 
   return (
     <div className={`${heightClassName} w-full overflow-hidden rounded-xl border border-[#E0E5E2] bg-[#EEF1EF]`}>
@@ -233,29 +260,33 @@ export function LiveDispatchMap({
             />
           ))}
 
-          {focusJob && (
-            <>
-              <PinMarker
-                lat={focusJob.pickupLat}
-                lng={focusJob.pickupLng}
-                title={`Pickup: ${focusJob.pickupName}`}
-                subtitle={`${focusJob.orderNumber} · ${focusJob.pickupAddress}`}
-                variant="pickup"
-              />
-              <PinMarker
-                lat={focusJob.dropoffLat}
-                lng={focusJob.dropoffLng}
-                title={`Drop-off: ${focusJob.dropoffName}`}
-                subtitle={`${JOB_STATUS_LABELS[focusJob.status]} · ${focusJob.dropoffAddress}`}
-                variant="dropoff"
-              />
-              <RoutePolylineLayer
-                originLat={focusJob.pickupLat}
-                originLng={focusJob.pickupLng}
-                destLat={focusJob.dropoffLat}
-                destLng={focusJob.dropoffLng}
-              />
-            </>
+          {focusRequest && pickupCoords && (
+            <PinMarker
+              lat={pickupCoords.lat}
+              lng={pickupCoords.lng}
+              title={`Pickup: ${focusRequest.storeName}`}
+              subtitle={`${focusRequest.sellerOrderNumber} · ${formatAddress(focusRequest.pickupAddress)}`}
+              variant="pickup"
+            />
+          )}
+
+          {focusRequest && dropoffCoords && (
+            <PinMarker
+              lat={dropoffCoords.lat}
+              lng={dropoffCoords.lng}
+              title={`Drop-off: ${focusRequest.customerName}`}
+              subtitle={`${getStatusLabel(focusRequest.status)} · ${formatAddress(focusRequest.deliveryAddress)}`}
+              variant="dropoff"
+            />
+          )}
+
+          {pickupCoords && dropoffCoords && (
+            <RoutePolylineLayer
+              originLat={pickupCoords.lat}
+              originLng={pickupCoords.lng}
+              destLat={dropoffCoords.lat}
+              destLng={dropoffCoords.lng}
+            />
           )}
 
           {locations.map((loc) => (
@@ -263,7 +294,7 @@ export function LiveDispatchMap({
               key={loc.partnerId}
               lat={loc.lat}
               lng={loc.lng}
-              title={`Partner ${loc.partnerId}`}
+              title={`Partner ${loc.partnerId.slice(0, 8)}`}
               subtitle={`${loc.lat.toFixed(4)}, ${loc.lng.toFixed(4)}${loc.speedKmh ? ` · ${loc.speedKmh} km/h` : ''}`}
               variant="partner"
             />

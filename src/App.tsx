@@ -17,21 +17,21 @@ import {
 } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FirebaseProvider, useAuth, type DashboardView } from './context/AuthContext';
-import { db, handleFirestoreError, OperationType } from './lib/firebase';
-import { ROLE_LABELS } from './lib/utils';
+import { AGRIMART_URL, db } from './lib/firebase';
+import { getUserDisplayName, isAdminRole, isManagerRole, isPartnerRole, ROLE_LABELS } from './lib/utils';
 import { LandingSignIn } from './components/LandingSignIn';
 import { AdminDashboard } from './components/dashboards/AdminDashboard';
 import { ManagerDashboard } from './components/dashboards/ManagerDashboard';
 import { PartnerDashboard } from './components/dashboards/PartnerDashboard';
 import { CustomerTrackingView } from './components/CustomerTrackingView';
 import type {
-  DeliveryAuditLog,
-  DeliveryJob,
+  AppNotification,
+  AuditLog,
   DeliveryLocation,
-  DeliveryNotification,
   DeliveryPartner,
-  DeliveryStatusHistory,
+  DeliveryRequest,
   DeliveryZone,
+  TrackingEvent,
   UserProfile,
 } from './types/delivery';
 
@@ -39,12 +39,16 @@ function WorkspaceShell() {
   const {
     user,
     profile,
+    partnerProfile,
     authReady,
     loadingAuth,
     authError,
     activeDashboard,
     setActiveDashboard,
     signInWithGoogle,
+    signInWithEmail,
+    registerDeliveryPartner,
+    refreshPartnerProfile,
     signOut,
     canAccessAdmin,
     canAccessManager,
@@ -53,119 +57,229 @@ function WorkspaceShell() {
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [adminAvatarError, setAdminAvatarError] = useState(false);
+  const [listenerNotice, setListenerNotice] = useState<string | null>(null);
+
   const [zones, setZones] = useState<DeliveryZone[]>([]);
-  const [jobs, setJobs] = useState<DeliveryJob[]>([]);
+  const [requests, setRequests] = useState<DeliveryRequest[]>([]);
   const [partners, setPartners] = useState<DeliveryPartner[]>([]);
   const [locations, setLocations] = useState<DeliveryLocation[]>([]);
   const [users, setUsers] = useState<UserProfile[]>([]);
-  const [history, setHistory] = useState<DeliveryStatusHistory[]>([]);
-  const [notifications, setNotifications] = useState<DeliveryNotification[]>([]);
-  const [auditLogs, setAuditLogs] = useState<DeliveryAuditLog[]>([]);
+  const [trackingEvents, setTrackingEvents] = useState<TrackingEvent[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
 
   const uid = user?.uid || '';
   const role = profile?.role || 'customer';
+  const partnerApproved = partnerProfile?.verificationStatus === 'approved';
 
-  // Scoped, bounded real-time Firestore listeners (strictly gated on authReady && uid)
   useEffect(() => {
     if (!authReady || !uid || !profile) return;
+    setListenerNotice(null);
     const unsubs: Array<() => void> = [];
 
-    // Delivery zones (all signed-in users may read zones)
+    const warn = (label: string) => (err: unknown) => {
+      console.warn(`Firestore listener notice (${label}):`, err);
+      if (label === 'deliveryRequests' || label === 'deliveryPartners') {
+        setListenerNotice(
+          `Firestore access denied on "${label}". Merge and deploy the updated firestore.rules from the Admin Integration tab onto database ai-studio-f50a1f06-d37a-4df8-b60a-693e3c89fd7c.`,
+        );
+      }
+    };
+
+    // Real-time AgriMart deliveryRequests (role-scoped, bounded)
+    if (isManagerRole(role)) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'deliveryRequests'), limit(150)),
+          (snap) =>
+            setRequests(
+              snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<DeliveryRequest, 'id'>) }))
+                .sort((a, b) => (b.updatedAt?.seconds || 0) - (a.updatedAt?.seconds || 0)),
+            ),
+          warn('deliveryRequests'),
+        ),
+      );
+    } else if (isPartnerRole(role) && partnerApproved) {
+      // Approved partner reads open pending requests + assigned requests
+      const mergeMaps = new Map<string, DeliveryRequest>();
+      const pushMerged = () => {
+        setRequests(
+          Array.from(mergeMaps.values()).sort(
+            (a, b) => (b.updatedAt?.seconds || 0) - (a.updatedAt?.seconds || 0),
+          ),
+        );
+      };
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'deliveryRequests'), where('status', '==', 'pending'), limit(50)),
+          (snap) => {
+            snap.docChanges().forEach((change) => {
+              if (change.type === 'removed') mergeMaps.delete(change.doc.id);
+              else mergeMaps.set(change.doc.id, { id: change.doc.id, ...(change.doc.data() as Omit<DeliveryRequest, 'id'>) });
+            });
+            pushMerged();
+          },
+          warn('deliveryRequests'),
+        ),
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'deliveryRequests'), where('assignedPartnerId', '==', uid), limit(50)),
+          (snap) => {
+            snap.docChanges().forEach((change) => {
+              if (change.type === 'removed') {
+                const existing = mergeMaps.get(change.doc.id);
+                if (existing?.assignedPartnerId === uid) mergeMaps.delete(change.doc.id);
+              } else {
+                mergeMaps.set(change.doc.id, { id: change.doc.id, ...(change.doc.data() as Omit<DeliveryRequest, 'id'>) });
+              }
+            });
+            pushMerged();
+          },
+          warn('deliveryRequests'),
+        ),
+      );
+    } else {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'deliveryRequests'), where('customerId', '==', uid), limit(50)),
+          (snap) =>
+            setRequests(
+              snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<DeliveryRequest, 'id'>) }))
+                .sort((a, b) => (b.updatedAt?.seconds || 0) - (a.updatedAt?.seconds || 0)),
+            ),
+          warn('deliveryRequests'),
+        ),
+      );
+    }
+
+    // Tracking events
+    const trackingQuery = isManagerRole(role)
+      ? query(collection(db, 'trackingEvents'), limit(100))
+      : isPartnerRole(role)
+        ? query(collection(db, 'trackingEvents'), where('assignedPartnerId', '==', uid), limit(50))
+        : query(collection(db, 'trackingEvents'), where('customerId', '==', uid), limit(50));
+
+    unsubs.push(
+      onSnapshot(
+        trackingQuery,
+        (snap) =>
+          setTrackingEvents(
+            snap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<TrackingEvent, 'id'>) }))
+              .sort((a, b) => (b.timestamp?.seconds || 0) - (a.timestamp?.seconds || 0)),
+          ),
+        warn('trackingEvents'),
+      ),
+    );
+
+    // Notifications scoped to signed-in user
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'notifications'), where('userId', '==', uid), limit(50)),
+        (snap) =>
+          setNotifications(
+            snap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<AppNotification, 'id'>) }))
+              .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)),
+          ),
+        warn('notifications'),
+      ),
+    );
+
+    // Admin/Manager listeners
+    if (isManagerRole(role)) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'deliveryPartners'), limit(150)),
+          (snap) =>
+            setPartners(
+              snap.docs.map((d) => ({
+                id: d.id,
+                ...(d.data() as Omit<DeliveryPartner, 'id'>),
+                userId: (d.data() as DeliveryPartner).userId || d.id,
+              })),
+            ),
+          warn('deliveryPartners'),
+        ),
+      );
+    }
+
+    if (isAdminRole(role)) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'users'), limit(150)),
+          (snap) =>
+            setUsers(
+              snap.docs.map((d) => ({
+                uid: d.id,
+                ...(d.data() as Omit<UserProfile, 'uid'>),
+              })),
+            ),
+          warn('users'),
+        ),
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'auditLogs'), limit(80)),
+          (snap) =>
+            setAuditLogs(
+              snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<AuditLog, 'id'>) }))
+                .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)),
+            ),
+          warn('auditLogs'),
+        ),
+      );
+    }
+
+    // Optional delivery-only extension collections (non-blocking if rules not yet added)
     unsubs.push(
       onSnapshot(
         query(collection(db, 'deliveryZones'), limit(50)),
         (snap) => setZones(snap.docs.map((d) => d.data() as DeliveryZone)),
-        (err) => handleFirestoreError(err, OperationType.LIST, 'deliveryZones'),
+        () => {},
       ),
     );
-
-    // Jobs query strictly scoped to role to satisfy Firestore Security Rules
-    const jobsQuery =
-      role === 'super_admin' || role === 'delivery_admin' || role === 'delivery_manager'
-        ? query(collection(db, 'deliveryJobs'), limit(100))
-        : role === 'delivery_partner'
-          ? query(collection(db, 'deliveryJobs'), where('assignedPartnerId', '==', uid), limit(50))
-          : query(collection(db, 'deliveryJobs'), where('dropoffCustomerId', '==', uid), limit(50));
-
-    unsubs.push(
-      onSnapshot(
-        jobsQuery,
-        (snap) => setJobs(snap.docs.map((d) => d.data() as DeliveryJob)),
-        (err) => handleFirestoreError(err, OperationType.LIST, 'deliveryJobs'),
-      ),
-    );
-
-    // Live locations
-    const locQuery =
-      role === 'super_admin' || role === 'delivery_admin' || role === 'delivery_manager'
-        ? query(collection(db, 'deliveryLocations'), limit(50))
-        : query(collection(db, 'deliveryLocations'), where('partnerId', '==', uid), limit(10));
-
+    const locQuery = isManagerRole(role)
+      ? query(collection(db, 'deliveryLocations'), limit(50))
+      : query(collection(db, 'deliveryLocations'), where('partnerId', '==', uid), limit(10));
     unsubs.push(
       onSnapshot(
         locQuery,
         (snap) => setLocations(snap.docs.map((d) => d.data() as DeliveryLocation)),
-        (err) => handleFirestoreError(err, OperationType.LIST, 'deliveryLocations'),
+        () => {},
       ),
     );
-
-    if (role === 'super_admin' || role === 'delivery_admin' || role === 'delivery_manager') {
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'deliveryPartners'), limit(100)),
-          (snap) => setPartners(snap.docs.map((d) => d.data() as DeliveryPartner)),
-          (err) => handleFirestoreError(err, OperationType.LIST, 'deliveryPartners'),
-        ),
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'deliveryStatusHistory'), limit(60)),
-          (snap) => setHistory(snap.docs.map((d) => ({ id: d.id, ...(d.data() as DeliveryStatusHistory) }))),
-          (err) => handleFirestoreError(err, OperationType.LIST, 'deliveryStatusHistory'),
-        ),
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'users'), limit(100)),
-          (snap) => setUsers(snap.docs.map((d) => d.data() as UserProfile)),
-          (err) => handleFirestoreError(err, OperationType.LIST, 'users'),
-        ),
-      );
-    }
-
-    if (role === 'super_admin' || role === 'delivery_admin') {
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'deliveryNotifications'), limit(50)),
-          (snap) => setNotifications(snap.docs.map((d) => ({ id: d.id, ...(d.data() as DeliveryNotification) }))),
-          (err) => handleFirestoreError(err, OperationType.LIST, 'deliveryNotifications'),
-        ),
-      );
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'deliveryAuditLogs'), limit(50)),
-          (snap) => setAuditLogs(snap.docs.map((d) => ({ id: d.id, ...(d.data() as DeliveryAuditLog) }))),
-          (err) => handleFirestoreError(err, OperationType.LIST, 'deliveryAuditLogs'),
-        ),
-      );
-    }
 
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [authReady, uid, role, profile]);
+  }, [authReady, uid, role, profile, partnerApproved]);
 
   if (!authReady) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F6F7F6] text-sm text-[#52605B]">
-        Initializing Uzhavan Direct Delivery…
+        Connecting to AgriMart Delivery…
       </div>
     );
   }
 
   if (!user || !profile) {
-    return <LandingSignIn onSignIn={signInWithGoogle} loading={loadingAuth} error={authError} />;
+    return (
+      <LandingSignIn
+        onSignIn={signInWithGoogle}
+        onEmailSignIn={signInWithEmail}
+        onRegisterPartner={registerDeliveryPartner}
+        loading={loadingAuth}
+        error={authError}
+      />
+    );
   }
+
+  const displayName = getUserDisplayName(profile);
 
   const navItems: Array<{ id: DashboardView; label: string; icon: typeof LayoutDashboard; show: boolean }> = [
     { id: 'admin', label: 'Admin Command', icon: ShieldCheck, show: canAccessAdmin },
@@ -181,7 +295,7 @@ function WorkspaceShell() {
       <div>
         <div className="px-2 py-2 border-b border-[#EEF1EF] pb-4">
           <p className="text-base font-semibold tracking-tight text-[#111816]">Uzhavan Direct</p>
-          <p className="text-xs text-[#52605B]">Delivery Operations</p>
+          <p className="text-xs text-[#52605B]">AgriMart Delivery Ops</p>
         </div>
 
         <nav className="mt-5 space-y-1">
@@ -218,20 +332,20 @@ function WorkspaceShell() {
             {!adminAvatarError ? (
               <img
                 src="/src/assets/images/avatar_admin_1797739183544.jpg"
-                alt={profile.displayName}
+                alt={displayName}
                 referrerPolicy="no-referrer"
                 onError={() => setAdminAvatarError(true)}
                 className="h-full w-full object-cover"
               />
             ) : (
               <div className="flex h-full w-full items-center justify-center text-xs font-semibold text-[#1B5E3F]">
-                {profile.displayName.slice(0, 1).toUpperCase()}
+                {displayName.slice(0, 1).toUpperCase()}
               </div>
             )}
           </div>
           <div className="min-w-0">
-            <p className="text-xs font-medium text-[#111816] truncate">{profile.displayName}</p>
-            <p className="text-[11px] text-[#52605B] truncate">{ROLE_LABELS[profile.role]}</p>
+            <p className="text-xs font-medium text-[#111816] truncate">{displayName}</p>
+            <p className="text-[11px] text-[#52605B] truncate">{ROLE_LABELS[profile.role] || profile.role}</p>
           </div>
         </div>
         <button
@@ -248,12 +362,10 @@ function WorkspaceShell() {
 
   return (
     <div className="min-h-screen bg-[#F6F7F6] flex">
-      {/* Desktop sidebar */}
       <aside className="hidden lg:block w-[248px] shrink-0 fixed inset-y-0 left-0 z-30">
         {sidebarContent}
       </aside>
 
-      {/* Mobile drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div className="w-[248px] h-full">{sidebarContent}</div>
@@ -283,20 +395,26 @@ function WorkspaceShell() {
             </p>
           </div>
           <a
-            href="https://uzhavan-direct-psi.vercel.app/"
+            href={AGRIMART_URL}
             target="_blank"
             rel="noopener noreferrer"
             className="text-xs font-medium text-[#1B5E3F] hover:underline whitespace-nowrap shrink-0"
           >
-            Open Storefront
+            Open AgriMart
           </a>
         </header>
 
-        <main className="flex-1 p-5 lg:p-8 max-w-[1360px] w-full mx-auto">
+        <main className="flex-1 p-5 lg:p-8 max-w-[1440px] w-full mx-auto space-y-4">
+          {listenerNotice && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+              {listenerNotice}
+            </div>
+          )}
+
           {activeDashboard === 'admin' && canAccessAdmin && (
             <AdminDashboard
               actor={profile}
-              jobs={jobs}
+              requests={requests}
               partners={partners}
               zones={zones}
               locations={locations}
@@ -308,25 +426,31 @@ function WorkspaceShell() {
           {activeDashboard === 'manager' && canAccessManager && (
             <ManagerDashboard
               actor={profile}
-              jobs={jobs}
+              requests={requests}
               partners={partners}
               zones={zones}
               locations={locations}
-              history={history}
+              trackingEvents={trackingEvents}
             />
           )}
           {activeDashboard === 'partner' && canAccessPartner && (
             <PartnerDashboard
               actor={profile}
-              jobs={jobs}
-              partners={partners}
+              partnerProfile={partnerProfile}
+              requests={requests}
               zones={zones}
               locations={locations}
               isAdminPreview={canAccessAdmin}
+              onPartnerProfileUpdated={refreshPartnerProfile}
             />
           )}
           {activeDashboard === 'tracking' && (
-            <CustomerTrackingView jobs={jobs} zones={zones} locations={locations} />
+            <CustomerTrackingView
+              requests={requests}
+              trackingEvents={trackingEvents}
+              zones={zones}
+              locations={locations}
+            />
           )}
         </main>
       </div>
