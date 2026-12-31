@@ -70,16 +70,20 @@ export interface DeliveryZone {
 
 export interface DeliveryPartner {
   id?: string;
+  uid?: string;
   userId: string;
   fullName: string;
   email?: string;
   phone: string;
   vehicleType?: VehicleType;
   vehicleNumber?: string;
+  district?: string;
+  state?: string;
   serviceArea?: string;
   zoneId?: string;
   zoneName?: string;
   licenseNumber?: string;
+  isAvailable?: boolean;
   availability?: PartnerAvailability;
   verificationStatus: PartnerVerificationStatus;
   activeJobsCount?: number;

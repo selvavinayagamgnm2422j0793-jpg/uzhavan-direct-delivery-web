@@ -115,7 +115,10 @@ async function findShipmentIdForSellerOrder(sellerOrderId: string): Promise<stri
 
 /**
  * Self-registration for a Delivery Partner on the Delivery Website.
- * Always sets verificationStatus: 'pending' — partners cannot self-approve.
+ * Document ID is strictly `auth.uid` (matching `uid` and `userId`).
+ * Always sets `verificationStatus: 'pending'` — partners cannot self-approve.
+ * Writes `users/{uid}` and `deliveryPartners/{uid}` safely without rolling back
+ * partner profile creation if an existing user's role is locked by AgriMart rules.
  */
 export async function submitPartnerApplication(payload: {
   userId: string;
@@ -124,86 +127,136 @@ export async function submitPartnerApplication(payload: {
   phone: string;
   vehicleType: VehicleType;
   vehicleNumber: string;
-  serviceArea: string;
+  district: string;
+  state?: string;
   licenseNumber?: string;
 }): Promise<DeliveryPartner> {
   const safeUid = sanitizeId(payload.userId);
+  const fullName = payload.fullName.trim().slice(0, 120);
+  const email = payload.email.trim().toLowerCase().slice(0, 160);
+  const phone = payload.phone.trim().slice(0, 20);
+  const vehicleNumber = payload.vehicleNumber.trim().toUpperCase().slice(0, 24);
+  const district = payload.district.trim().slice(0, 80);
+  const state = (payload.state || 'Tamil Nadu').trim().slice(0, 80);
+  const licenseNumber = (payload.licenseNumber || '').trim().slice(0, 48);
+
+  if (!safeUid || fullName.length < 2 || !email.includes('@') || phone.length < 7 || vehicleNumber.length < 4 || district.length < 2) {
+    throw new Error('Please fill in all required partner details accurately.');
+  }
+
   const now = serverTimestamp();
 
-  const partnerRecord = {
+  const partnerFields: Record<string, unknown> = {
+    uid: safeUid,
     userId: safeUid,
-    fullName: payload.fullName.trim().slice(0, 120),
-    email: payload.email.trim().slice(0, 200),
-    phone: payload.phone.trim().slice(0, 24),
+    fullName,
+    email,
+    phone,
     vehicleType: payload.vehicleType,
-    vehicleNumber: payload.vehicleNumber.trim().toUpperCase().slice(0, 24),
-    serviceArea: payload.serviceArea.trim().slice(0, 160),
-    licenseNumber: (payload.licenseNumber || '').trim().slice(0, 48),
+    vehicleNumber,
+    district,
+    state,
+    ...(licenseNumber ? { licenseNumber } : {}),
+    isAvailable: false,
     availability: 'offline' as PartnerAvailability,
     verificationStatus: 'pending' as PartnerVerificationStatus,
-    activeJobsCount: 0,
-    completedDeliveries: 0,
-    createdAt: now,
     updatedAt: now,
   };
 
+  // Step 1: Ensure users/{uid} exists with non-privileged 'delivery' role
+  // (never downgrade/escalate admin or farmer accounts).
+  const userRef = doc(db, 'users', safeUid);
   try {
     await runTransaction(db, async (tx) => {
-      const partnerRef = doc(db, 'deliveryPartners', safeUid);
-      const userRef = doc(db, 'users', safeUid);
-      const [partnerSnap, userSnap] = await Promise.all([tx.get(partnerRef), tx.get(userRef)]);
-
-      if (partnerSnap.exists()) {
-        const existingStatus = (partnerSnap.data() as DeliveryPartner).verificationStatus;
-        if (existingStatus === 'approved') {
-          throw new Error('This account is already an approved delivery partner.');
-        }
-        tx.update(partnerRef, {
-          fullName: partnerRecord.fullName,
-          phone: partnerRecord.phone,
-          vehicleType: partnerRecord.vehicleType,
-          vehicleNumber: partnerRecord.vehicleNumber,
-          serviceArea: partnerRecord.serviceArea,
-          licenseNumber: partnerRecord.licenseNumber,
-          verificationStatus: 'pending',
-          updatedAt: now,
-        });
-      } else {
-        tx.set(partnerRef, partnerRecord);
-      }
-
+      const userSnap = await tx.get(userRef);
       if (!userSnap.exists()) {
         tx.set(userRef, {
           uid: safeUid,
-          email: partnerRecord.email,
-          fullName: partnerRecord.fullName,
-          phone: partnerRecord.phone,
+          email,
+          fullName,
+          phone,
           role: 'delivery',
           status: 'active',
           createdAt: now,
           updatedAt: now,
         });
       } else {
-        const currentRole = userSnap.data()?.role;
-        // Never downgrade existing admins or overwrite unrelated roles
+        const currentRole = String(userSnap.data()?.role || '');
         if (currentRole === 'customer' || !currentRole) {
           tx.update(userRef, {
-            fullName: partnerRecord.fullName,
-            phone: partnerRecord.phone,
+            fullName,
+            phone,
             role: 'delivery',
             updatedAt: now,
           });
         }
       }
     });
+  } catch (userErr) {
+    // Do not abort partner application if an existing AgriMart user doc
+    // restricts role updates — proceed to submit deliveryPartners/{uid}
+    // so the admin still sees and approves the pending application.
+    console.warn('Non-fatal users/{uid} sync notice during partner registration:', userErr);
+  }
+
+  // Step 2: Atomically create (or retry updating non-approved) deliveryPartners/{uid}
+  try {
+    await runTransaction(db, async (tx) => {
+      const partnerRef = doc(db, 'deliveryPartners', safeUid);
+      const partnerSnap = await tx.get(partnerRef);
+
+      if (partnerSnap.exists()) {
+        const existingStatus = (partnerSnap.data() as DeliveryPartner).verificationStatus;
+        if (existingStatus === 'approved') {
+          throw new Error('This account is already an approved delivery partner.');
+        }
+        if (existingStatus === 'rejected' || existingStatus === 'suspended') {
+          throw new Error(`Your partner application is currently ${existingStatus}. Please contact the administrator.`);
+        }
+        tx.update(partnerRef, {
+          fullName,
+          phone,
+          vehicleType: payload.vehicleType,
+          vehicleNumber,
+          district,
+          state,
+          ...(licenseNumber ? { licenseNumber } : {}),
+          isAvailable: false,
+          availability: 'offline',
+          updatedAt: now,
+        });
+      } else {
+        tx.set(partnerRef, {
+          ...partnerFields,
+          createdAt: now,
+        });
+      }
+    });
 
     return {
-      ...partnerRecord,
       id: safeUid,
-      createdAt: undefined,
-      updatedAt: undefined,
+      uid: safeUid,
+      userId: safeUid,
+      fullName,
+      email,
+      phone,
+      vehicleType: payload.vehicleType,
+      vehicleNumber,
+      district,
+      state,
+      ...(licenseNumber ? { licenseNumber } : {}),
+      isAvailable: false,
+      availability: 'offline',
+      verificationStatus: 'pending',
     };
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (
+      rawMsg.toLowerCase().includes('already an approved') ||
+      rawMsg.toLowerCase().includes('please contact the administrator')
+    ) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, `deliveryPartners/${safeUid}`);
   }
 }
@@ -227,7 +280,7 @@ export async function updatePartnerVerificationStatus(
     const batch = writeBatch(db);
     batch.update(doc(db, 'deliveryPartners', partnerId), {
       verificationStatus: status,
-      ...(status !== 'approved' ? { availability: 'offline' } : {}),
+      ...(status !== 'approved' ? { availability: 'offline', isAvailable: false } : {}),
       updatedAt: now,
     });
 
@@ -992,6 +1045,7 @@ export async function updatePartnerAvailability(
   try {
     await updateDoc(doc(db, 'deliveryPartners', partnerId), {
       availability,
+      isAvailable: availability === 'available',
       updatedAt: serverTimestamp(),
     });
   } catch (err) {

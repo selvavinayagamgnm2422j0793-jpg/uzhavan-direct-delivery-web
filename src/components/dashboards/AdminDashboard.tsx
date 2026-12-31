@@ -610,7 +610,9 @@ export function AdminDashboard({
                       {p.vehicleType ? VEHICLE_LABELS[p.vehicleType] || p.vehicleType : '—'}
                       {p.vehicleNumber ? ` · ${p.vehicleNumber}` : ''}
                     </td>
-                    <td className="px-4 py-3 text-[#52605B]">{p.serviceArea || p.zoneName || '—'}</td>
+                    <td className="px-4 py-3 text-[#52605B]">
+                      {[p.district, p.state].filter(Boolean).join(', ') || p.serviceArea || p.zoneName || '—'}
+                    </td>
                     <td className={`px-4 py-3 font-medium ${VERIFICATION_TEXT_COLOR[p.verificationStatus] || 'text-[#52605B]'}`}>
                       {VERIFICATION_LABELS[p.verificationStatus] || p.verificationStatus}
                     </td>

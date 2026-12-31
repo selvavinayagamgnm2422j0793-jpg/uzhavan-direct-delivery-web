@@ -49,6 +49,8 @@ export function PartnerDashboard({
   zones,
   locations,
   isAdminPreview,
+  initialBanner,
+  initialError,
   onPartnerProfileUpdated,
 }: {
   actor: UserProfile;
@@ -57,13 +59,21 @@ export function PartnerDashboard({
   zones: DeliveryZone[];
   locations: DeliveryLocation[];
   isAdminPreview: boolean;
+  initialBanner?: string | null;
+  initialError?: string | null;
   onPartnerProfileUpdated: () => Promise<void>;
 }) {
   const [selectedRequestId, setSelectedRequestId] = useState<string>('');
   const [otpInput, setOtpInput] = useState('');
   const [generatedOtpPreview, setGeneratedOtpPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(
+    initialBanner
+      ? { kind: 'ok', text: initialBanner }
+      : initialError
+        ? { kind: 'error', text: initialError }
+        : null,
+  );
   const [avatarError, setAvatarError] = useState(false);
 
   const [applyForm, setApplyForm] = useState({
@@ -71,7 +81,8 @@ export function PartnerDashboard({
     phone: actor.phone || '',
     vehicleType: 'bike' as VehicleType,
     vehicleNumber: '',
-    serviceArea: '',
+    district: '',
+    state: 'Tamil Nadu',
     licenseNumber: '',
   });
 
@@ -90,13 +101,14 @@ export function PartnerDashboard({
         phone: applyForm.phone,
         vehicleType: applyForm.vehicleType,
         vehicleNumber: applyForm.vehicleNumber,
-        serviceArea: applyForm.serviceArea,
+        district: applyForm.district,
+        state: applyForm.state,
         licenseNumber: applyForm.licenseNumber,
       });
       await onPartnerProfileUpdated();
       setFeedback({
         kind: 'ok',
-        text: 'Delivery partner application submitted. An administrator must approve your account before you can accept orders.',
+        text: 'Application submitted successfully. Please wait for administrator approval.',
       });
     } catch (err) {
       setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Unable to submit application.' });
@@ -109,9 +121,9 @@ export function PartnerDashboard({
     return (
       <div className="max-w-lg mx-auto space-y-5">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[#111816]">Register as Delivery Partner</h1>
+          <h1 className="text-2xl font-semibold tracking-tight text-[#111816]">Delivery Partner Application</h1>
           <p className="mt-1 text-sm text-[#52605B]">
-            Submit your vehicle details to join the AgriMart delivery network. Admin approval is required before accepting shipments.
+            Submit your vehicle details to join the AgriMart delivery network. Administrator approval is required before accepting shipments.
           </p>
         </div>
         {feedback && (
@@ -133,9 +145,16 @@ export function PartnerDashboard({
             required
           />
           <Input
+            type="email"
+            value={actor.email}
+            disabled
+            className="bg-[#F6F7F6] text-[#52605B]"
+            aria-label="Email address"
+          />
+          <Input
             value={applyForm.phone}
             onChange={(e) => setApplyForm({ ...applyForm, phone: e.target.value })}
-            placeholder="Phone number"
+            placeholder="Mobile number"
             required
           />
           <div className="grid grid-cols-2 gap-2">
@@ -153,23 +172,31 @@ export function PartnerDashboard({
             <Input
               value={applyForm.vehicleNumber}
               onChange={(e) => setApplyForm({ ...applyForm, vehicleNumber: e.target.value })}
-              placeholder="Vehicle number"
+              placeholder="Vehicle registration number"
               required
             />
           </div>
-          <Input
-            value={applyForm.serviceArea}
-            onChange={(e) => setApplyForm({ ...applyForm, serviceArea: e.target.value })}
-            placeholder="Service area / city"
-            required
-          />
+          <div className="grid grid-cols-2 gap-2">
+            <Input
+              value={applyForm.district}
+              onChange={(e) => setApplyForm({ ...applyForm, district: e.target.value })}
+              placeholder="District"
+              required
+            />
+            <Input
+              value={applyForm.state}
+              onChange={(e) => setApplyForm({ ...applyForm, state: e.target.value })}
+              placeholder="State"
+              required
+            />
+          </div>
           <Input
             value={applyForm.licenseNumber}
             onChange={(e) => setApplyForm({ ...applyForm, licenseNumber: e.target.value })}
             placeholder="Driving license number (optional)"
           />
           <Button type="submit" disabled={busy} className="w-full">
-            {busy ? 'Submitting…' : 'Submit for Admin Approval'}
+            {busy ? 'Submitting…' : 'Submit Application for Approval'}
           </Button>
         </form>
       </div>
@@ -187,16 +214,17 @@ export function PartnerDashboard({
         )}
         <h1 className="text-lg font-semibold text-[#111816]">
           {isPending
-            ? 'Partner Account Pending Admin Approval'
+            ? 'Application submitted successfully. Please wait for administrator approval.'
             : `Partner Account ${partnerProfile.verificationStatus}`}
         </h1>
         <p className="text-xs text-[#52605B] leading-relaxed">
           {isPending
-            ? 'Your delivery partner application has been saved and is awaiting verification by an AgriMart administrator. You will be able to accept shipments once approved.'
+            ? 'Your delivery partner application is saved in AgriMart and visible under Delivery Partner Approvals. You will be able to accept shipments once approved.'
             : 'Your account is currently not permitted to accept delivery orders. Please contact the administrator.'}
         </p>
         <div className="pt-2 text-xs text-[#52605B] font-mono">
-          {partnerProfile.fullName} · {partnerProfile.vehicleNumber || '—'} · {partnerProfile.serviceArea || '—'}
+          {partnerProfile.fullName} · {partnerProfile.vehicleNumber || '—'} ·{' '}
+          {[partnerProfile.district, partnerProfile.state].filter(Boolean).join(', ') || partnerProfile.serviceArea || '—'}
         </div>
         <Button variant="secondary" size="sm" onClick={() => onPartnerProfileUpdated()}>
           Refresh Status
@@ -367,7 +395,7 @@ export function PartnerDashboard({
             </h1>
             <p className="text-xs text-[#52605B]">
               {partnerProfile
-                ? `${partnerProfile.vehicleType ? VEHICLE_LABELS[partnerProfile.vehicleType] || partnerProfile.vehicleType : 'Partner'} · ${partnerProfile.vehicleNumber || 'Approved'} · ${partnerProfile.serviceArea || 'Active'}`
+                ? `${partnerProfile.vehicleType ? VEHICLE_LABELS[partnerProfile.vehicleType] || partnerProfile.vehicleType : 'Partner'} · ${partnerProfile.vehicleNumber || 'Approved'} · ${[partnerProfile.district, partnerProfile.state].filter(Boolean).join(', ') || partnerProfile.serviceArea || 'Active'}`
                 : 'Partner Dispatch Preview (Admin)'}
             </p>
           </div>

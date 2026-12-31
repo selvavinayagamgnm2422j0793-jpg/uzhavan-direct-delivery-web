@@ -44,7 +44,8 @@ export function LandingSignIn({
     phone: '',
     vehicleType: 'bike',
     vehicleNumber: '',
-    serviceArea: '',
+    district: '',
+    state: 'Tamil Nadu',
     licenseNumber: '',
   });
 
@@ -76,7 +77,8 @@ export function LandingSignIn({
       partnerForm.password.length < 6 ||
       !partnerForm.phone.trim() ||
       !partnerForm.vehicleNumber.trim() ||
-      !partnerForm.serviceArea.trim()
+      !partnerForm.district.trim() ||
+      !partnerForm.state.trim()
     ) {
       setLocalError('Complete all required partner fields (password min. 6 characters).');
       return;
@@ -285,17 +287,23 @@ export function LandingSignIn({
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <Input
-                        value={partnerForm.serviceArea}
-                        onChange={(e) => setPartnerForm({ ...partnerForm, serviceArea: e.target.value })}
-                        placeholder="Service area / city"
+                        value={partnerForm.district}
+                        onChange={(e) => setPartnerForm({ ...partnerForm, district: e.target.value })}
+                        placeholder="District (required)"
                         required
                       />
                       <Input
-                        value={partnerForm.licenseNumber || ''}
-                        onChange={(e) => setPartnerForm({ ...partnerForm, licenseNumber: e.target.value })}
-                        placeholder="License no. (optional)"
+                        value={partnerForm.state}
+                        onChange={(e) => setPartnerForm({ ...partnerForm, state: e.target.value })}
+                        placeholder="State (required)"
+                        required
                       />
                     </div>
+                    <Input
+                      value={partnerForm.licenseNumber || ''}
+                      onChange={(e) => setPartnerForm({ ...partnerForm, licenseNumber: e.target.value })}
+                      placeholder="Driving license number (optional)"
+                    />
                     <Button type="submit" className="w-full" disabled={loading}>
                       <UserPlus className="h-4 w-4" />
                       {loading ? 'Submitting…' : 'Submit Partner Application'}

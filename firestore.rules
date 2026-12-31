@@ -1,17 +1,18 @@
 rules_version = '2';
 
-// PROPOSED MERGED FIRESTORE RULES FOR:
+// PROPOSED MERGED FIRESTORE SECURITY RULES FOR:
 //   Firebase Project: tangential-yew-pdrm3
 //   Named Database:   ai-studio-f50a1f06-d37a-4df8-b60a-693e3c89fd7c
 //
-// IMPORTANT: Merge these delivery/order rules with your existing AgriMart rules
-// for catalog collections (`products`, `categories`, `stores`, `carts`, `reviews`,
-// `coupons`, `payments`, `commissions`, `payouts`, `supportTickets`, `farmerProfiles`).
-// Do NOT blindly overwrite your live AgriMart rules with only this snippet.
+// IMPORTANT: Merge these rules into your existing AgriMart `firestore.rules`
+// file without removing your rules for `products`, `categories`, `stores`,
+// `carts`, `reviews`, `coupons`, `payments`, `commissions`, `payouts`,
+// `supportTickets`, or `farmerProfiles`. Do NOT allow public database writes.
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // ---- Shared Auth & RBAC Helpers ----
     function isSignedIn() {
       return request.auth != null;
     }
@@ -20,12 +21,12 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email == 'selvavinayagam603@gmail.com';
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function userDoc() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'selvavinayagam603@gmail.com';
     }
 
     function hasUserDoc() {
@@ -33,7 +34,7 @@ service cloud.firestore {
     }
 
     function userRole() {
-      return hasUserDoc() ? userDoc().data.role : 'none';
+      return hasUserDoc() ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role : 'none';
     }
 
     function isAdmin() {
@@ -45,63 +46,130 @@ service cloud.firestore {
       return isAdmin() || (isVerified() && userRole() == 'delivery_manager');
     }
 
-    function isDeliveryRole() {
-      return isSignedIn() && userRole() in ['delivery', 'delivery_partner'];
-    }
-
     function isApprovedPartner() {
-      return isDeliveryRole()
+      return isSignedIn()
         && exists(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid))
         && get(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid)).data.verificationStatus == 'approved';
     }
 
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidPartnerFields(data, partnerId) {
+      return data.keys().hasAll([
+          'userId', 'fullName', 'email', 'phone',
+          'vehicleType', 'vehicleNumber', 'district', 'state',
+          'verificationStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'userId', 'fullName', 'email', 'phone',
+          'vehicleType', 'vehicleNumber', 'district', 'state',
+          'serviceArea', 'zoneId', 'zoneName', 'licenseNumber',
+          'isAvailable', 'availability', 'activeJobsCount', 'completedDeliveries',
+          'verificationStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == partnerId
+        && (!('uid' in data) || data.uid == partnerId)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 20
+        && data.vehicleType in ['bike', 'ev_scooter', 'ev_van', 'van', 'mini_truck', 'cold_van']
+        && data.vehicleNumber is string && data.vehicleNumber.size() >= 4 && data.vehicleNumber.size() <= 24
+        && data.district is string && data.district.size() >= 2 && data.district.size() <= 80
+        && data.state is string && data.state.size() >= 2 && data.state.size() <= 80
+        && isOptString(data, 'serviceArea', 160)
+        && isOptString(data, 'zoneId', 64)
+        && isOptString(data, 'zoneName', 100)
+        && isOptString(data, 'licenseNumber', 48)
+        && (!('isAvailable' in data) || data.isAvailable is bool)
+        && (!('availability' in data) || data.availability in ['available', 'busy', 'offline'])
+        && (!('activeJobsCount' in data) || (data.activeJobsCount is number && data.activeJobsCount >= 0 && data.activeJobsCount <= 100))
+        && (!('completedDeliveries' in data) || (data.completedDeliveries is number && data.completedDeliveries >= 0 && data.completedDeliveries <= 100000))
+        && data.verificationStatus in ['pending', 'approved', 'rejected', 'suspended']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // ---- users ----
+    // Self-registration may only assign non-privileged roles ('customer' or 'delivery').
+    // Email verification is intentionally NOT required on initial signup so email/password
+    // applicants can register cleanly, while admin access ALWAYS requires verified email.
     match /users/{userId} {
-      allow get: if isSignedIn() && (request.auth.uid == userId || isManagerOrAdmin());
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isManagerOrAdmin());
       allow list: if isAdmin();
       allow create: if isSignedIn()
+        && isValidId(userId)
         && request.auth.uid == userId
+        && request.resource.data.uid == userId
         && (
           (isBootstrappedAdmin() && request.resource.data.role in ['admin', 'super_admin'])
           || request.resource.data.role in ['customer', 'delivery']
-        );
+        )
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
       allow update: if isAdmin()
         || (
           isSignedIn()
+          && isValidId(userId)
           && request.auth.uid == userId
+          && request.resource.data.uid == resource.data.uid
           && (
             request.resource.data.role == resource.data.role
             || (resource.data.role == 'customer' && request.resource.data.role == 'delivery')
           )
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'fullName', 'displayName', 'phone', 'role', 'updatedAt'
+          ])
         );
       allow delete: if isAdmin();
     }
 
     // ---- deliveryPartners (synced between Delivery Website and AgriMart Admin Dashboard) ----
     match /deliveryPartners/{partnerId} {
-      allow get: if isSignedIn() && (request.auth.uid == partnerId || isManagerOrAdmin());
+      // Partners can read only their own application; admins/managers can read all.
+      allow get: if isSignedIn() && isValidId(partnerId) && (request.auth.uid == partnerId || isManagerOrAdmin());
       allow list: if isManagerOrAdmin();
-      // Partners may self-register ONLY with verificationStatus == 'pending'
+
+      // Authenticated applicants may create ONLY their own pending application (no self-approval).
       allow create: if isSignedIn()
+        && isValidId(partnerId)
         && request.auth.uid == partnerId
-        && request.resource.data.userId == partnerId
-        && request.resource.data.verificationStatus == 'pending';
-      // Only admin may approve/reject/suspend; partners can update own contact/availability only
+        && isValidPartnerFields(request.resource.data, partnerId)
+        && request.resource.data.verificationStatus == 'pending'
+        && (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false)
+        && (!('availability' in request.resource.data) || request.resource.data.availability == 'offline')
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      // Only verified administrators may approve, reject, or suspend applications.
+      // Applicants may update availability (if approved) or retry pending application fields (never verificationStatus).
       allow update: if isAdmin()
         || (
           isSignedIn()
+          && isValidId(partnerId)
           && request.auth.uid == partnerId
+          && request.resource.data.userId == resource.data.userId
+          && (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid)
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
           && request.resource.data.verificationStatus == resource.data.verificationStatus
           && (
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['availability', 'updatedAt'])
+            (
+              resource.data.verificationStatus == 'approved'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['availability', 'isAvailable', 'updatedAt'])
+            )
             || (
               resource.data.verificationStatus != 'approved'
+              && isValidPartnerFields(request.resource.data, partnerId)
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                'fullName', 'phone', 'vehicleType', 'vehicleNumber', 'serviceArea', 'licenseNumber', 'updatedAt'
+                'fullName', 'phone', 'vehicleType', 'vehicleNumber', 'district', 'state',
+                'licenseNumber', 'isAvailable', 'availability', 'updatedAt'
               ])
             )
           )
         );
+
       allow delete: if isAdmin();
     }
 
@@ -123,7 +191,6 @@ service cloud.firestore {
       );
       allow create: if isAdmin();
       allow update: if isManagerOrAdmin()
-        // Atomic claim by an approved partner on an unassigned pending shipment
         || (
           isApprovedPartner()
           && resource.data.status == 'pending'
@@ -134,7 +201,6 @@ service cloud.firestore {
             'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'status', 'updatedAt'
           ])
         )
-        // Lifecycle transitions or decline by the assigned approved partner only
         || (
           isApprovedPartner()
           && resource.data.assignedPartnerId == request.auth.uid
@@ -211,7 +277,7 @@ service cloud.firestore {
         );
     }
 
-    // ---- trackingEvents (append-only audit timeline for customer order history) ----
+    // ---- trackingEvents ----
     match /trackingEvents/{eventId} {
       allow get, list: if isSignedIn() && (
         isManagerOrAdmin()

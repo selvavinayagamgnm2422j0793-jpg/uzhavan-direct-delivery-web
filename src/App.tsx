@@ -18,7 +18,7 @@ import {
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FirebaseProvider, useAuth, type DashboardView } from './context/AuthContext';
 import { AGRIMART_URL, db } from './lib/firebase';
-import { getUserDisplayName, isAdminRole, isManagerRole, isPartnerRole, ROLE_LABELS } from './lib/utils';
+import { getUserDisplayName, isAdminRole, isManagerRole, ROLE_LABELS } from './lib/utils';
 import { LandingSignIn } from './components/LandingSignIn';
 import { AdminDashboard } from './components/dashboards/AdminDashboard';
 import { ManagerDashboard } from './components/dashboards/ManagerDashboard';
@@ -43,6 +43,7 @@ function WorkspaceShell() {
     authReady,
     loadingAuth,
     authError,
+    partnerRegistrationBanner,
     activeDashboard,
     setActiveDashboard,
     signInWithGoogle,
@@ -100,7 +101,7 @@ function WorkspaceShell() {
           warn('deliveryRequests'),
         ),
       );
-    } else if (isPartnerRole(role) && partnerApproved) {
+    } else if (partnerApproved) {
       // Approved partner reads open pending requests + assigned requests
       const mergeMaps = new Map<string, DeliveryRequest>();
       const pushMerged = () => {
@@ -158,7 +159,7 @@ function WorkspaceShell() {
     // Tracking events
     const trackingQuery = isManagerRole(role)
       ? query(collection(db, 'trackingEvents'), limit(100))
-      : isPartnerRole(role)
+      : partnerApproved
         ? query(collection(db, 'trackingEvents'), where('assignedPartnerId', '==', uid), limit(50))
         : query(collection(db, 'trackingEvents'), where('customerId', '==', uid), limit(50));
 
@@ -284,7 +285,7 @@ function WorkspaceShell() {
   const navItems: Array<{ id: DashboardView; label: string; icon: typeof LayoutDashboard; show: boolean }> = [
     { id: 'admin', label: 'Admin Command', icon: ShieldCheck, show: canAccessAdmin },
     { id: 'manager', label: 'Manager Dispatch', icon: LayoutDashboard, show: canAccessManager },
-    { id: 'partner', label: 'Partner Field', icon: Truck, show: canAccessPartner },
+    { id: 'partner', label: partnerProfile || canAccessAdmin ? 'Partner Field' : 'Apply as Partner', icon: Truck, show: canAccessPartner },
     { id: 'tracking', label: 'Customer Tracking', icon: Compass, show: true },
   ];
 
@@ -441,6 +442,8 @@ function WorkspaceShell() {
               zones={zones}
               locations={locations}
               isAdminPreview={canAccessAdmin}
+              initialBanner={partnerRegistrationBanner}
+              initialError={authError}
               onPartnerProfileUpdated={refreshPartnerProfile}
             />
           )}
