@@ -1819,8 +1819,9 @@ export async function requestDeliveryConfirmation(
 
   let requestStatusBefore: string | null = request.status || null;
   let partnerVerificationStatus: string | null = null;
-  let userActive = true;
+  let userActive = false;
   let assignedPartnerMatch = false;
+  let schemaCheck: Record<string, unknown> | undefined;
   const writesAttempted: WriteAttemptLog[] = [];
 
   try {
@@ -1838,77 +1839,87 @@ export async function requestDeliveryConfirmation(
         tx.get(confirmRef),
       ]);
 
-      if (!authDiag.emailVerifiedClaim) {
-        throw new Error(
-          'Your email verification claim is missing or could not be verified. Please sign out, verify your email, and sign in again.',
-        );
-      }
-      if (!reqSnap.exists()) {
-        throw new Error('Delivery request not found.');
-      }
-
-      const current = reqSnap.data() as DeliveryRequest;
-      requestStatusBefore = current.status || null;
-
+      const current = reqSnap.exists() ? (reqSnap.data() as DeliveryRequest) : null;
       const userData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
       const partnerData = partnerSnap.exists() ? (partnerSnap.data() as Record<string, unknown>) : null;
+      const existingConfirm = confirmSnap.exists()
+        ? (confirmSnap.data() as Partial<DeliveryConfirmation>)
+        : null;
 
-      userActive = isUserRecordActive(userData);
-      if (!userActive) {
-        throw new Error('Your account is not active and cannot request delivery confirmation.');
-      }
-
+      requestStatusBefore = current?.status || null;
+      userActive = userSnap.exists() && isUserRecordActive(userData);
       partnerVerificationStatus = partnerData
         ? String((partnerData as unknown as DeliveryPartner).verificationStatus || '')
         : null;
       const isApprovedPartner = partnerSnap.exists() && partnerVerificationStatus === 'approved';
       assignedPartnerMatch =
-        typeof current.assignedPartnerId === 'string' && current.assignedPartnerId === authDiag.uid;
+        typeof current?.assignedPartnerId === 'string' && current.assignedPartnerId === authDiag.uid;
 
+      // Safe diagnostic flags only (no PII, no customer contact/address, no tokens)
+      schemaCheck = {
+        reqExists: reqSnap.exists(),
+        reqIsOutForDelivery: current?.status === 'out_for_delivery',
+        reqHasOrderId: typeof current?.orderId === 'string' && current.orderId.length > 0,
+        reqHasCustomerId: typeof current?.customerId === 'string' && current.customerId.length > 0,
+        userDocExists: userSnap.exists(),
+        userDocRole: userData ? String(userData.role || '') : null,
+        partnerDocExists: partnerSnap.exists(),
+        confirmAlreadyExists: confirmSnap.exists(),
+        confirmExistingStatus: existingConfirm?.status || null,
+        includesConfirmedAtNull: true,
+      };
+
+      if (!authDiag.emailVerifiedClaim) {
+        throw new Error(
+          'Your email verification claim is missing or could not be verified. Please sign out, verify your email, and sign in again.',
+        );
+      }
+      if (!reqSnap.exists() || !current) {
+        throw new Error('Delivery request not found.');
+      }
+
+      // Preserve customer role — authorization is governed by approved deliveryPartners/{uid} + active users/{uid}.
+      if (!userActive) {
+        throw new Error('Your account is not active and cannot request delivery confirmation.');
+      }
       if (!isApprovedPartner || !assignedPartnerMatch) {
         throw new Error(
           'Only the assigned, approved delivery partner can request delivery confirmation for this order.',
         );
       }
-
       if (current.status !== 'out_for_delivery') {
         throw new Error(
           'Delivery confirmation can only be requested when the order is Out for Delivery.',
         );
       }
-
       if (
-        !current.orderId ||
-        !current.sellerOrderId ||
-        !current.customerId ||
-        !current.sellerId
+        typeof current.orderId !== 'string' ||
+        current.orderId.length === 0 ||
+        typeof current.customerId !== 'string' ||
+        current.customerId.length === 0
       ) {
-        throw new Error(
-          'This delivery request is missing required order, seller, or customer IDs.',
-        );
+        throw new Error('This delivery request is missing required orderId or customerId.');
       }
 
+      // Never overwrite an existing confirmation document.
       if (confirmSnap.exists()) {
-        const existing = confirmSnap.data() as Partial<DeliveryConfirmation>;
-        if (existing.status === 'awaiting_customer' || existing.status === 'confirmed') {
-          return { status: existing.status, alreadyRequested: true };
-        }
+        const existingStatus = existingConfirm?.status || 'awaiting_customer';
+        return { status: existingStatus, alreadyRequested: true };
       }
 
+      // Exact 7-field payload matching deployed isValidDeliveryConfirmation() rules.
       const confirmPayload = {
         requestId: request.id,
-        orderId: String(current.orderId),
-        sellerOrderId: String(current.sellerOrderId),
-        customerId: String(current.customerId),
-        sellerId: String(current.sellerId),
+        orderId: current.orderId,
+        customerId: current.customerId,
         partnerId: authDiag.uid,
         status: 'awaiting_customer' as const,
         requestedAt: now,
-        updatedAt: now,
+        confirmedAt: null,
       };
       writesAttempted.push({
         collection: 'deliveryConfirmations',
-        operation: confirmSnap.exists() ? 'update' : 'create',
+        operation: 'create',
         path: `deliveryConfirmations/${request.id}`,
         changedFields: Object.keys(confirmPayload),
       });
@@ -1923,7 +1934,7 @@ export async function requestDeliveryConfirmation(
     if (
       rawMsg.includes('Only the assigned, approved delivery partner') ||
       rawMsg.includes('Delivery confirmation can only be requested') ||
-      rawMsg.includes('missing required order') ||
+      rawMsg.includes('missing required orderId') ||
       rawMsg.includes('Your account is not active') ||
       rawMsg.includes('Your email verification claim is missing') ||
       rawMsg.includes('Delivery request not found')
@@ -1942,12 +1953,13 @@ export async function requestDeliveryConfirmation(
       requestStatusBefore,
       targetStatus: 'awaiting_customer',
       writesAttempted,
+      schemaCheck,
       err,
     });
     const code = (err as { code?: string })?.code;
     if (code === 'permission-denied') {
       throw new Error(
-        `Firestore denied creating deliveryConfirmations/${request.id} in database ${FIRESTORE_DATABASE_ID}. Verify the deliveryConfirmations rules are published in Firebase Console and try again.`,
+        `Firestore denied creating deliveryConfirmations/${request.id} in database ${FIRESTORE_DATABASE_ID}. Verify the deployed isValidDeliveryConfirmation / canRequestDeliveryConfirmation rules and try again.`,
       );
     }
     handleFirestoreError(err, OperationType.WRITE, `deliveryConfirmations/${request.id}`);

@@ -260,13 +260,13 @@ export interface DeliveryConfirmation {
   id?: string;
   requestId: string;
   orderId: string;
-  sellerOrderId: string;
+  sellerOrderId?: string;
   customerId: string;
-  sellerId: string;
+  sellerId?: string;
   partnerId: string;
   status: DeliveryConfirmationStatus;
   requestedAt?: Timestamp;
-  confirmedAt?: Timestamp;
+  confirmedAt?: Timestamp | null;
   updatedAt?: Timestamp;
 }
 
