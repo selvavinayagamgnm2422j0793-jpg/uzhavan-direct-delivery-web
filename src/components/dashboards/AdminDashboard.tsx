@@ -174,7 +174,7 @@ export function AdminDashboard({
       const result = await reconcileConfirmedOrders(actor);
       setBanner({
         kind: 'ok',
-        text: `Reconciliation complete: checked ${result.checked} seller orders, created ${result.created} missing delivery requests, ${result.alreadySynced} already synced, ${result.skippedIneligible} ineligible/cancelled.`,
+        text: `Reconciliation complete: checked ${result.checked} seller orders, created ${result.created} missing delivery requests, backfilled ${result.assignmentsBackfilled} accepted assignments, ${result.alreadySynced} already synced, ${result.skippedIneligible} ineligible/cancelled.`,
       });
     } catch (err) {
       setBanner({

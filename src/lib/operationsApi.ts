@@ -93,7 +93,7 @@ async function notifyEcommerceSync(
 }
 
 const VALID_TRANSITIONS: Record<string, DeliveryStatus[]> = {
-  order_confirmed: ['pending', 'partner_assigned', 'cancelled'],
+  order_confirmed: ['pending', 'partner_assigned', 'accepted', 'cancelled'],
   pending: ['partner_assigned', 'accepted', 'cancelled'],
   partner_assigned: ['accepted', 'pending', 'cancelled'],
   accepted: ['pickup_confirmed', 'picked_up', 'pending', 'cancelled'],
@@ -103,6 +103,116 @@ const VALID_TRANSITIONS: Record<string, DeliveryStatus[]> = {
   delivered: [],
   cancelled: [],
 };
+
+const PARTNER_ALLOWED_TRANSITIONS: Record<string, DeliveryStatus[]> = {
+  accepted: ['pickup_confirmed', 'picked_up'],
+  pickup_confirmed: ['picked_up', 'out_for_delivery', 'delivered'],
+  picked_up: ['out_for_delivery', 'delivered'],
+  out_for_delivery: ['delivered'],
+};
+
+interface WriteAttemptLog {
+  collection: string;
+  operation: 'create' | 'update';
+  path: string;
+  changedFields: string[];
+}
+
+async function ensureAuthenticatedActor(actorUid: string): Promise<{
+  uid: string;
+  emailVerifiedProp: boolean;
+  emailVerifiedClaim: boolean;
+}> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Please sign in before performing delivery actions.');
+  }
+  if (actorUid && currentUser.uid !== actorUid) {
+    throw new Error('Authenticated user mismatch. Please sign out and sign in again.');
+  }
+  let emailVerifiedClaim = false;
+  try {
+    let tokenResult = await currentUser.getIdTokenResult();
+    emailVerifiedClaim = tokenResult.claims.email_verified === true;
+    if (!emailVerifiedClaim && currentUser.emailVerified) {
+      await currentUser.getIdToken(true);
+      tokenResult = await currentUser.getIdTokenResult();
+      emailVerifiedClaim = tokenResult.claims.email_verified === true;
+    }
+  } catch {
+    emailVerifiedClaim = currentUser.emailVerified;
+  }
+  return {
+    uid: currentUser.uid,
+    emailVerifiedProp: currentUser.emailVerified,
+    emailVerifiedClaim,
+  };
+}
+
+function logDeliveryWriteDiagnostic(payload: {
+  functionName: string;
+  requestId: string;
+  uid: string;
+  emailVerifiedProp: boolean;
+  emailVerifiedClaim: boolean;
+  partnerVerificationStatus: string | null;
+  requestStatusBefore: string | null;
+  targetStatus: string | null;
+  writesAttempted: WriteAttemptLog[];
+  err: unknown;
+}): void {
+  const errorCode = (payload.err as { code?: string })?.code || 'unknown';
+  // Safe diagnostics: NEVER log passwords, tokens, customer addresses, prices, or secrets.
+  console.error('[DeliveryOps] Transaction rejected', {
+    projectId: FIREBASE_PROJECT_ID,
+    databaseId: FIRESTORE_DATABASE_ID,
+    functionName: payload.functionName,
+    path: `deliveryRequests/${payload.requestId}`,
+    uid: payload.uid,
+    emailVerifiedProp: payload.emailVerifiedProp,
+    emailVerifiedClaim: payload.emailVerifiedClaim,
+    partnerVerificationStatus: payload.partnerVerificationStatus,
+    requestStatusBefore: payload.requestStatusBefore,
+    targetStatus: payload.targetStatus,
+    writesAttempted: payload.writesAttempted,
+    errorCode,
+  });
+}
+
+async function sendOrderNotificationBestEffort(payload: {
+  userId?: string | null;
+  title: string;
+  message: string;
+  type: 'order_status' | 'delivery_request';
+  orderId: string;
+  deliveryRequestId: string;
+}): Promise<void> {
+  if (!payload.userId) return;
+  const ntfId = makeEventId('ntf');
+  try {
+    await setDoc(doc(db, 'notifications', ntfId), {
+      userId: payload.userId,
+      title: payload.title.slice(0, 140),
+      message: payload.message.slice(0, 260),
+      type: payload.type,
+      read: false,
+      orderId: payload.orderId,
+      deliveryRequestId: payload.deliveryRequestId,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    // Non-blocking: never roll back an atomic delivery status transition if cross-user
+    // notification writes are restricted by AgriMart's live rules.
+    console.warn('[DeliveryOps] Non-blocking notification deferred', {
+      projectId: FIREBASE_PROJECT_ID,
+      databaseId: FIRESTORE_DATABASE_ID,
+      collection: 'notifications',
+      operation: 'create',
+      path: `notifications/${ntfId}`,
+      errorCode: (err as { code?: string })?.code || 'unknown',
+    });
+  }
+}
 
 async function findShipmentIdForSellerOrder(sellerOrderId: string): Promise<string | null> {
   try {
@@ -481,7 +591,9 @@ export async function updatePartnerVerificationStatus(
 
 /**
  * Admin-only: Atomically assign an approved delivery partner to a shipment request.
- * Synchronizes deliveryRequests, deliveryAssignments, sellerOrders, orders, shipments, trackingEvents, and notifications.
+ * Uses status `'accepted'` to match AgriMart's live delivery status enum.
+ * Synchronizes deliveryRequests, deliveryAssignments, sellerOrders, orders, shipments, and trackingEvents atomically.
+ * Sends notifications non-blockingly after commit.
  */
 export async function assignPartnerToRequest(
   actor: UserProfile,
@@ -496,79 +608,116 @@ export async function assignPartnerToRequest(
     throw new Error('Only admin-approved delivery partners can be assigned to orders.');
   }
 
+  const authDiag = await ensureAuthenticatedActor(actor.uid);
   const shipmentId = request.shipmentId || (await findShipmentIdForSellerOrder(request.sellerOrderId));
   const now = serverTimestamp();
+  const partnerId = partner.userId || partner.id || '';
   const partnerName = (partner.fullName || 'Delivery Partner').slice(0, 120);
-  const partnerPhone = (partner.phone || '').slice(0, 24);
-  const nextStatus: DeliveryStatus = 'partner_assigned';
+  const partnerPhone = (partner.phone || '').slice(0, 20);
+  const nextStatus: DeliveryStatus = 'accepted';
   const noteText =
-    note?.trim().slice(0, 260) || `Assigned ${partnerName} to shipment ${request.sellerOrderNumber}.`;
+    note?.trim().slice(0, 260) || `Admin assigned ${partnerName} to deliver your order.`;
+
+  let requestStatusBefore: string | null = request.status || null;
+  let partnerVerificationStatus: string | null = partner.verificationStatus || null;
+  const writesAttempted: WriteAttemptLog[] = [];
 
   try {
     await runTransaction(db, async (tx) => {
+      writesAttempted.length = 0;
       const reqRef = doc(db, 'deliveryRequests', request.id);
-      const reqSnap = await tx.get(reqRef);
+      const partnerRef = doc(db, 'deliveryPartners', partnerId);
+      const assignRef = doc(db, 'deliveryAssignments', request.id);
+      const shipmentRef = shipmentId ? doc(db, 'shipments', shipmentId) : null;
+
+      const [reqSnap, partnerSnap, assignSnap, shipmentSnap] = await Promise.all([
+        tx.get(reqRef),
+        tx.get(partnerRef),
+        tx.get(assignRef),
+        shipmentRef ? tx.get(shipmentRef) : Promise.resolve(null),
+      ]);
+
       if (!reqSnap.exists()) throw new Error('Delivery request no longer exists.');
       const current = reqSnap.data() as DeliveryRequest;
+      requestStatusBefore = current.status || null;
       if (current.status === 'delivered' || current.status === 'cancelled') {
         throw new Error(`Cannot assign partner to a ${current.status} delivery.`);
       }
 
-      const partnerSnap = await tx.get(doc(db, 'deliveryPartners', partner.userId));
-      if (!partnerSnap.exists() || (partnerSnap.data() as DeliveryPartner).verificationStatus !== 'approved') {
+      partnerVerificationStatus = partnerSnap.exists()
+        ? String((partnerSnap.data() as DeliveryPartner).verificationStatus || '')
+        : null;
+      if (!partnerSnap.exists() || partnerVerificationStatus !== 'approved') {
         throw new Error('Selected partner is no longer approved.');
       }
 
-      const shipmentRef = shipmentId ? doc(db, 'shipments', shipmentId) : null;
-      const shipmentSnap = shipmentRef ? await tx.get(shipmentRef) : null;
-
-      tx.update(reqRef, {
-        assignedPartnerId: partner.userId,
+      const reqFields = {
+        assignedPartnerId: partnerId,
         assignedPartnerName: partnerName,
         assignedPartnerPhone: partnerPhone,
         status: nextStatus,
         updatedAt: now,
-      });
+      };
+      writesAttempted.push({ collection: 'deliveryRequests', operation: 'update', path: `deliveryRequests/${request.id}`, changedFields: Object.keys(reqFields) });
+      tx.update(reqRef, reqFields);
 
-      tx.set(doc(db, 'deliveryAssignments', request.id), {
-        requestId: request.id,
-        orderId: current.orderId,
-        sellerOrderId: current.sellerOrderId,
-        partnerId: partner.userId,
-        partnerName,
-        partnerPhone,
-        customerId: current.customerId,
-        sellerId: current.sellerId,
-        storeName: current.storeName || '',
-        deliveryFee: Number(current.deliveryFee || 0),
-        status: nextStatus,
-        acceptedAt: now,
-        updatedAt: now,
-      });
+      if (assignSnap.exists()) {
+        const assignUpdate = {
+          partnerId,
+          partnerName,
+          partnerPhone,
+          status: nextStatus,
+          updatedAt: now,
+        };
+        writesAttempted.push({ collection: 'deliveryAssignments', operation: 'update', path: `deliveryAssignments/${request.id}`, changedFields: Object.keys(assignUpdate) });
+        tx.update(assignRef, assignUpdate);
+      } else {
+        const assignCreate = {
+          requestId: request.id,
+          orderId: current.orderId,
+          sellerOrderId: current.sellerOrderId,
+          partnerId,
+          partnerName,
+          partnerPhone,
+          customerId: current.customerId,
+          sellerId: current.sellerId,
+          storeName: (current.storeName || '').slice(0, 120),
+          deliveryFee: Number(current.deliveryFee || 0),
+          status: nextStatus,
+          acceptedAt: now,
+          updatedAt: now,
+        };
+        writesAttempted.push({ collection: 'deliveryAssignments', operation: 'create', path: `deliveryAssignments/${request.id}`, changedFields: Object.keys(assignCreate) });
+        tx.set(assignRef, assignCreate);
+      }
 
       if (current.sellerOrderId) {
-        tx.update(doc(db, 'sellerOrders', current.sellerOrderId), {
-          deliveryPartnerId: partner.userId,
+        const sellerUpdate = {
+          deliveryPartnerId: partnerId,
           deliveryPartnerName: partnerName,
           deliveryPartnerPhone: partnerPhone,
           updatedAt: now,
-        });
+        };
+        writesAttempted.push({ collection: 'sellerOrders', operation: 'update', path: `sellerOrders/${current.sellerOrderId}`, changedFields: Object.keys(sellerUpdate) });
+        tx.update(doc(db, 'sellerOrders', current.sellerOrderId), sellerUpdate);
       }
 
       if (current.orderId) {
-        tx.update(doc(db, 'orders', current.orderId), {
-          assignedPartnerId: partner.userId,
+        const orderUpdate = {
+          assignedPartnerId: partnerId,
           assignedPartnerName: partnerName,
           assignedPartnerPhone: partnerPhone,
           deliveryStatus: nextStatus,
           updatedAt: now,
-        });
+        };
+        writesAttempted.push({ collection: 'orders', operation: 'update', path: `orders/${current.orderId}`, changedFields: Object.keys(orderUpdate) });
+        tx.update(doc(db, 'orders', current.orderId), orderUpdate);
       }
 
       if (shipmentRef && shipmentSnap?.exists()) {
         const prevHistory = Array.isArray(shipmentSnap.data()?.history) ? shipmentSnap.data()?.history : [];
-        tx.update(shipmentRef, {
-          deliveryPartnerId: partner.userId,
+        const shipUpdate = {
+          deliveryPartnerId: partnerId,
           deliveryPartnerName: partnerName,
           status: nextStatus,
           history: [
@@ -576,49 +725,32 @@ export async function assignPartnerToRequest(
             { status: nextStatus, note: noteText, timestamp: new Date().toISOString() },
           ],
           updatedAt: now,
-        });
+        };
+        writesAttempted.push({ collection: 'shipments', operation: 'update', path: `shipments/${shipmentId}`, changedFields: Object.keys(shipUpdate) });
+        tx.update(shipmentRef, shipUpdate);
       }
 
-      tx.set(doc(db, 'trackingEvents', makeEventId('trk')), {
+      const trkId = makeEventId('trk');
+      const trkPayload = {
         orderId: current.orderId,
         sellerOrderId: current.sellerOrderId,
         requestId: request.id,
         customerId: current.customerId,
         sellerId: current.sellerId,
-        assignedPartnerId: partner.userId,
+        assignedPartnerId: partnerId,
         status: nextStatus,
         note: noteText,
-        updatedBy: actor.uid,
+        updatedBy: authDiag.uid,
         location: null,
         timestamp: now,
-      });
+      };
+      writesAttempted.push({ collection: 'trackingEvents', operation: 'create', path: `trackingEvents/${trkId}`, changedFields: Object.keys(trkPayload) });
+      tx.set(doc(db, 'trackingEvents', trkId), trkPayload);
 
-      tx.set(doc(db, 'notifications', makeEventId('ntf')), {
-        userId: partner.userId,
-        title: `New delivery assigned (${current.sellerOrderNumber || current.orderNumber})`,
-        message: `Pickup from ${current.storeName || 'farmer'} for order ${current.orderNumber}.`.slice(0, 260),
-        type: 'delivery_request',
-        read: false,
-        orderId: current.orderId,
-        deliveryRequestId: request.id,
-        createdAt: now,
-      });
-
-      if (current.customerId) {
-        tx.set(doc(db, 'notifications', makeEventId('ntf')), {
-          userId: current.customerId,
-          title: `Partner assigned for ${current.orderNumber}`,
-          message: `${partnerName} has been assigned to deliver your shipment from ${current.storeName || 'the farmer'}.`.slice(0, 260),
-          type: 'order_status',
-          read: false,
-          orderId: current.orderId,
-          deliveryRequestId: request.id,
-          createdAt: now,
-        });
-      }
-
-      tx.set(doc(db, 'auditLogs', makeEventId('aud')), {
-        actorUid: actor.uid,
+      const audId = makeEventId('aud');
+      writesAttempted.push({ collection: 'auditLogs', operation: 'create', path: `auditLogs/${audId}`, changedFields: ['actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt'] });
+      tx.set(doc(db, 'auditLogs', audId), {
+        actorUid: authDiag.uid,
         actorEmail: actor.email.slice(0, 160),
         action: 'assign_delivery',
         entityType: 'deliveryRequests',
@@ -628,6 +760,25 @@ export async function assignPartnerToRequest(
       });
     });
 
+    await Promise.all([
+      sendOrderNotificationBestEffort({
+        userId: partnerId,
+        title: `New delivery assigned (${request.sellerOrderNumber || request.orderNumber})`,
+        message: `Pickup from ${request.storeName || 'farmer'} for order ${request.orderNumber}.`,
+        type: 'delivery_request',
+        orderId: request.orderId,
+        deliveryRequestId: request.id,
+      }),
+      sendOrderNotificationBestEffort({
+        userId: request.customerId,
+        title: `Partner assigned for ${request.orderNumber}`,
+        message: `${partnerName} has been assigned to deliver your shipment from ${request.storeName || 'the farmer'}.`,
+        type: 'order_status',
+        orderId: request.orderId,
+        deliveryRequestId: request.id,
+      }),
+    ]);
+
     await notifyEcommerceSync(request.orderId, request.orderNumber, nextStatus, noteText);
     await publishTrackingSnapshot({
       orderId: request.orderId,
@@ -636,12 +787,27 @@ export async function assignPartnerToRequest(
       partnerName,
     });
   } catch (err) {
+    logDeliveryWriteDiagnostic({
+      functionName: 'assignPartnerToRequest',
+      requestId: request.id,
+      uid: authDiag.uid,
+      emailVerifiedProp: authDiag.emailVerifiedProp,
+      emailVerifiedClaim: authDiag.emailVerifiedClaim,
+      partnerVerificationStatus,
+      requestStatusBefore,
+      targetStatus: nextStatus,
+      writesAttempted,
+      err,
+    });
     handleFirestoreError(err, OperationType.UPDATE, `deliveryRequests/${request.id}`);
   }
 }
 
 /**
- * Atomic transaction preventing two delivery partners from claiming/accepting the same shipment.
+ * Atomic transaction allowing ONLY an approved delivery partner to accept an eligible
+ * unassigned request (or a request pre-assigned to them). Prevents double-claims.
+ * Authorizes strictly via `deliveryPartners/{auth.uid}.verificationStatus === 'approved'`,
+ * independent of `users/{uid}.role` (preserves customer account & order history).
  */
 export async function acceptDeliveryRequestAtomic(
   actor: UserProfile,
@@ -652,118 +818,153 @@ export async function acceptDeliveryRequestAtomic(
     throw new Error('Your delivery partner account must be approved by an admin before accepting orders.');
   }
 
+  const authDiag = await ensureAuthenticatedActor(actor.uid);
   const shipmentId = request.shipmentId || (await findShipmentIdForSellerOrder(request.sellerOrderId));
   const now = serverTimestamp();
   const partnerName = (partner.fullName || getUserDisplayName(actor)).slice(0, 120);
-  const partnerPhone = (partner.phone || '').slice(0, 24);
+  const partnerPhone = (partner.phone || '').slice(0, 20);
   const noteText = `${partnerName} accepted shipment ${request.sellerOrderNumber || request.orderNumber}.`;
+
+  let requestStatusBefore: string | null = request.status || null;
+  let partnerVerificationStatus: string | null = partner.verificationStatus || null;
+  const writesAttempted: WriteAttemptLog[] = [];
 
   try {
     await runTransaction(db, async (tx) => {
+      writesAttempted.length = 0;
       const reqRef = doc(db, 'deliveryRequests', request.id);
-      const partnerRef = doc(db, 'deliveryPartners', actor.uid);
-      const [reqSnap, partnerSnap] = await Promise.all([tx.get(reqRef), tx.get(partnerRef)]);
+      const partnerRef = doc(db, 'deliveryPartners', authDiag.uid);
+      const assignRef = doc(db, 'deliveryAssignments', request.id);
+      const shipmentRef = shipmentId ? doc(db, 'shipments', shipmentId) : null;
 
-      if (!partnerSnap.exists() || (partnerSnap.data() as DeliveryPartner).verificationStatus !== 'approved') {
+      const [reqSnap, partnerSnap, assignSnap, shipmentSnap] = await Promise.all([
+        tx.get(reqRef),
+        tx.get(partnerRef),
+        tx.get(assignRef),
+        shipmentRef ? tx.get(shipmentRef) : Promise.resolve(null),
+      ]);
+
+      partnerVerificationStatus = partnerSnap.exists()
+        ? String((partnerSnap.data() as DeliveryPartner).verificationStatus || '')
+        : null;
+      if (!partnerSnap.exists() || partnerVerificationStatus !== 'approved') {
         throw new Error('Partner approval required before accepting orders.');
       }
       if (!reqSnap.exists()) throw new Error('Delivery request not found.');
 
       const current = reqSnap.data() as DeliveryRequest;
-      const canClaimOpen = current.status === 'pending' && !current.assignedPartnerId;
+      requestStatusBefore = current.status || null;
+      const isUnassigned = !current.assignedPartnerId;
+      const canClaimOpen = current.status === 'pending' && isUnassigned;
       const canAcceptAssigned =
-        current.status === 'partner_assigned' && current.assignedPartnerId === actor.uid;
+        current.status === 'partner_assigned' && current.assignedPartnerId === authDiag.uid;
 
       if (!canClaimOpen && !canAcceptAssigned) {
         throw new Error('This shipment has already been accepted or reassigned to another partner.');
       }
 
-      const shipmentRef = shipmentId ? doc(db, 'shipments', shipmentId) : null;
-      const shipmentSnap = shipmentRef ? await tx.get(shipmentRef) : null;
-
-      tx.update(reqRef, {
-        assignedPartnerId: actor.uid,
+      const reqUpdate = {
+        assignedPartnerId: authDiag.uid,
         assignedPartnerName: partnerName,
         assignedPartnerPhone: partnerPhone,
-        status: 'accepted',
+        status: 'accepted' as DeliveryStatus,
         updatedAt: now,
-      });
+      };
+      writesAttempted.push({ collection: 'deliveryRequests', operation: 'update', path: `deliveryRequests/${request.id}`, changedFields: Object.keys(reqUpdate) });
+      tx.update(reqRef, reqUpdate);
 
-      tx.set(doc(db, 'deliveryAssignments', request.id), {
-        requestId: request.id,
-        orderId: current.orderId,
-        sellerOrderId: current.sellerOrderId,
-        partnerId: actor.uid,
-        partnerName,
-        partnerPhone,
-        customerId: current.customerId,
-        sellerId: current.sellerId,
-        storeName: current.storeName || '',
-        deliveryFee: Number(current.deliveryFee || 0),
-        status: 'accepted',
-        acceptedAt: now,
-        updatedAt: now,
-      });
+      if (assignSnap.exists()) {
+        const assignUpdate = {
+          status: 'accepted' as DeliveryStatus,
+          updatedAt: now,
+        };
+        writesAttempted.push({ collection: 'deliveryAssignments', operation: 'update', path: `deliveryAssignments/${request.id}`, changedFields: Object.keys(assignUpdate) });
+        tx.update(assignRef, assignUpdate);
+      } else {
+        const assignCreate = {
+          requestId: request.id,
+          orderId: current.orderId,
+          sellerOrderId: current.sellerOrderId,
+          partnerId: authDiag.uid,
+          partnerName,
+          partnerPhone,
+          customerId: current.customerId,
+          sellerId: current.sellerId,
+          storeName: (current.storeName || '').slice(0, 120),
+          deliveryFee: Number(current.deliveryFee || 0),
+          status: 'accepted' as DeliveryStatus,
+          acceptedAt: now,
+          updatedAt: now,
+        };
+        writesAttempted.push({ collection: 'deliveryAssignments', operation: 'create', path: `deliveryAssignments/${request.id}`, changedFields: Object.keys(assignCreate) });
+        tx.set(assignRef, assignCreate);
+      }
 
       if (current.sellerOrderId) {
-        tx.update(doc(db, 'sellerOrders', current.sellerOrderId), {
-          deliveryPartnerId: actor.uid,
+        const sellerUpdate = {
+          deliveryPartnerId: authDiag.uid,
           deliveryPartnerName: partnerName,
           deliveryPartnerPhone: partnerPhone,
           updatedAt: now,
-        });
+        };
+        writesAttempted.push({ collection: 'sellerOrders', operation: 'update', path: `sellerOrders/${current.sellerOrderId}`, changedFields: Object.keys(sellerUpdate) });
+        tx.update(doc(db, 'sellerOrders', current.sellerOrderId), sellerUpdate);
       }
 
       if (current.orderId) {
-        tx.update(doc(db, 'orders', current.orderId), {
-          assignedPartnerId: actor.uid,
+        const orderUpdate = {
+          assignedPartnerId: authDiag.uid,
           assignedPartnerName: partnerName,
           assignedPartnerPhone: partnerPhone,
-          deliveryStatus: 'accepted',
+          deliveryStatus: 'accepted' as DeliveryStatus,
           updatedAt: now,
-        });
+        };
+        writesAttempted.push({ collection: 'orders', operation: 'update', path: `orders/${current.orderId}`, changedFields: Object.keys(orderUpdate) });
+        tx.update(doc(db, 'orders', current.orderId), orderUpdate);
       }
 
       if (shipmentRef && shipmentSnap?.exists()) {
         const prevHistory = Array.isArray(shipmentSnap.data()?.history) ? shipmentSnap.data()?.history : [];
-        tx.update(shipmentRef, {
-          deliveryPartnerId: actor.uid,
+        const shipUpdate = {
+          deliveryPartnerId: authDiag.uid,
           deliveryPartnerName: partnerName,
-          status: 'accepted',
+          status: 'accepted' as DeliveryStatus,
           history: [
             ...prevHistory,
             { status: 'accepted', note: noteText, timestamp: new Date().toISOString() },
           ],
           updatedAt: now,
-        });
+        };
+        writesAttempted.push({ collection: 'shipments', operation: 'update', path: `shipments/${shipmentId}`, changedFields: Object.keys(shipUpdate) });
+        tx.update(shipmentRef, shipUpdate);
       }
 
-      tx.set(doc(db, 'trackingEvents', makeEventId('trk')), {
+      const trkId = makeEventId('trk');
+      const trkPayload = {
         orderId: current.orderId,
         sellerOrderId: current.sellerOrderId,
         requestId: request.id,
         customerId: current.customerId,
         sellerId: current.sellerId,
-        assignedPartnerId: actor.uid,
-        status: 'accepted',
+        assignedPartnerId: authDiag.uid,
+        status: 'accepted' as DeliveryStatus,
         note: noteText,
-        updatedBy: actor.uid,
+        updatedBy: authDiag.uid,
         location: null,
         timestamp: now,
-      });
+      };
+      writesAttempted.push({ collection: 'trackingEvents', operation: 'create', path: `trackingEvents/${trkId}`, changedFields: Object.keys(trkPayload) });
+      tx.set(doc(db, 'trackingEvents', trkId), trkPayload);
+    });
 
-      if (current.customerId) {
-        tx.set(doc(db, 'notifications', makeEventId('ntf')), {
-          userId: current.customerId,
-          title: `Order ${current.orderNumber} accepted`,
-          message: `${partnerName} is heading to ${current.storeName || 'the farmer'} for pickup.`.slice(0, 260),
-          type: 'order_status',
-          read: false,
-          orderId: current.orderId,
-          deliveryRequestId: request.id,
-          createdAt: now,
-        });
-      }
+    // Non-blocking customer notification (runs after atomic commit)
+    await sendOrderNotificationBestEffort({
+      userId: request.customerId,
+      title: `Order ${request.orderNumber} accepted`,
+      message: `${partnerName} is heading to ${request.storeName || 'the farmer'} for pickup.`,
+      type: 'order_status',
+      orderId: request.orderId,
+      deliveryRequestId: request.id,
     });
 
     await notifyEcommerceSync(request.orderId, request.orderNumber, 'accepted', noteText);
@@ -774,75 +975,115 @@ export async function acceptDeliveryRequestAtomic(
       partnerName,
     });
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (
+      rawMsg.includes('Partner approval required') ||
+      rawMsg.includes('Delivery request not found') ||
+      rawMsg.includes('already been accepted')
+    ) {
+      throw err;
+    }
+    logDeliveryWriteDiagnostic({
+      functionName: 'acceptDeliveryRequestAtomic',
+      requestId: request.id,
+      uid: authDiag.uid,
+      emailVerifiedProp: authDiag.emailVerifiedProp,
+      emailVerifiedClaim: authDiag.emailVerifiedClaim,
+      partnerVerificationStatus,
+      requestStatusBefore,
+      targetStatus: 'accepted',
+      writesAttempted,
+      err,
+    });
     handleFirestoreError(err, OperationType.UPDATE, `deliveryRequests/${request.id}`);
   }
 }
 
 /**
- * Atomic rejection: releases shipment back to pending assignment queue.
+ * Atomic rejection: releases shipment back to pending (`Awaiting Partner`) queue.
  */
 export async function rejectDeliveryRequestAtomic(
   actor: UserProfile,
   request: DeliveryRequest,
   reason: string,
 ): Promise<void> {
+  const authDiag = await ensureAuthenticatedActor(actor.uid);
   const now = serverTimestamp();
   const noteText = reason.trim().slice(0, 240) || 'Partner declined assignment; returned to queue.';
+  let requestStatusBefore: string | null = request.status || null;
+  let partnerVerificationStatus: string | null = null;
+  const writesAttempted: WriteAttemptLog[] = [];
 
   try {
     await runTransaction(db, async (tx) => {
+      writesAttempted.length = 0;
       const reqRef = doc(db, 'deliveryRequests', request.id);
-      const reqSnap = await tx.get(reqRef);
+      const partnerRef = doc(db, 'deliveryPartners', authDiag.uid);
+      const [reqSnap, partnerSnap] = await Promise.all([tx.get(reqRef), tx.get(partnerRef)]);
+      partnerVerificationStatus = partnerSnap.exists()
+        ? String((partnerSnap.data() as DeliveryPartner).verificationStatus || '')
+        : null;
       if (!reqSnap.exists()) throw new Error('Delivery request not found.');
       const current = reqSnap.data() as DeliveryRequest;
-      if (current.assignedPartnerId !== actor.uid && !isAdminRole(actor.role)) {
+      requestStatusBefore = current.status || null;
+      const isAdmin = isAdminRole(actor.role);
+      if (!isAdmin && current.assignedPartnerId !== authDiag.uid) {
         throw new Error('Only the assigned partner or an admin can release this shipment.');
       }
 
       const prevRejected = Array.isArray(current.rejectedBy) ? current.rejectedBy : [];
-      const nextRejected = prevRejected.includes(actor.uid) ? prevRejected : [...prevRejected, actor.uid];
+      const nextRejected = prevRejected.includes(authDiag.uid) ? prevRejected : [...prevRejected, authDiag.uid];
 
-      tx.update(reqRef, {
+      const reqUpdate = {
         assignedPartnerId: null,
         assignedPartnerName: null,
         assignedPartnerPhone: null,
         rejectedBy: nextRejected,
-        status: 'pending',
+        status: 'pending' as DeliveryStatus,
         updatedAt: now,
-      });
+      };
+      writesAttempted.push({ collection: 'deliveryRequests', operation: 'update', path: `deliveryRequests/${request.id}`, changedFields: Object.keys(reqUpdate) });
+      tx.update(reqRef, reqUpdate);
 
       if (current.sellerOrderId) {
-        tx.update(doc(db, 'sellerOrders', current.sellerOrderId), {
+        const sellerUpdate = {
           deliveryPartnerId: '',
           deliveryPartnerName: '',
           deliveryPartnerPhone: '',
           updatedAt: now,
-        });
+        };
+        writesAttempted.push({ collection: 'sellerOrders', operation: 'update', path: `sellerOrders/${current.sellerOrderId}`, changedFields: Object.keys(sellerUpdate) });
+        tx.update(doc(db, 'sellerOrders', current.sellerOrderId), sellerUpdate);
       }
 
       if (current.orderId) {
-        tx.update(doc(db, 'orders', current.orderId), {
+        const orderUpdate = {
           assignedPartnerId: null,
           assignedPartnerName: null,
           assignedPartnerPhone: null,
-          deliveryStatus: 'pending',
+          deliveryStatus: 'pending' as DeliveryStatus,
           updatedAt: now,
-        });
+        };
+        writesAttempted.push({ collection: 'orders', operation: 'update', path: `orders/${current.orderId}`, changedFields: Object.keys(orderUpdate) });
+        tx.update(doc(db, 'orders', current.orderId), orderUpdate);
       }
 
-      tx.set(doc(db, 'trackingEvents', makeEventId('trk')), {
+      const trkId = makeEventId('trk');
+      const trkPayload = {
         orderId: current.orderId,
         sellerOrderId: current.sellerOrderId,
         requestId: request.id,
         customerId: current.customerId,
         sellerId: current.sellerId,
         assignedPartnerId: null,
-        status: 'pending',
+        status: 'pending' as DeliveryStatus,
         note: noteText,
-        updatedBy: actor.uid,
+        updatedBy: authDiag.uid,
         location: null,
         timestamp: now,
-      });
+      };
+      writesAttempted.push({ collection: 'trackingEvents', operation: 'create', path: `trackingEvents/${trkId}`, changedFields: Object.keys(trkPayload) });
+      tx.set(doc(db, 'trackingEvents', trkId), trkPayload);
     });
 
     await publishTrackingSnapshot({
@@ -852,12 +1093,26 @@ export async function rejectDeliveryRequestAtomic(
       partnerName: null,
     });
   } catch (err) {
+    logDeliveryWriteDiagnostic({
+      functionName: 'rejectDeliveryRequestAtomic',
+      requestId: request.id,
+      uid: authDiag.uid,
+      emailVerifiedProp: authDiag.emailVerifiedProp,
+      emailVerifiedClaim: authDiag.emailVerifiedClaim,
+      partnerVerificationStatus,
+      requestStatusBefore,
+      targetStatus: 'pending',
+      writesAttempted,
+      err,
+    });
     handleFirestoreError(err, OperationType.UPDATE, `deliveryRequests/${request.id}`);
   }
 }
 
 /**
- * Atomic workflow status transition with strict ownership and valid state-machine enforcement.
+ * Atomic workflow status transition with strict ownership, approved-partner profile check,
+ * and valid state-machine enforcement. Preserves `acceptedAt` on existing `deliveryAssignments`,
+ * never alters protected financial/customer/farmer fields, and sends notifications after commit.
  */
 export async function transitionDeliveryRequestStatus(
   actor: UserProfile,
@@ -866,64 +1121,95 @@ export async function transitionDeliveryRequestStatus(
   note: string,
   extra?: { failureReason?: string; otpVerified?: boolean },
 ): Promise<void> {
+  const authDiag = await ensureAuthenticatedActor(actor.uid);
   const shipmentId = request.shipmentId || (await findShipmentIdForSellerOrder(request.sellerOrderId));
   const now = serverTimestamp();
   const noteText = note.trim().slice(0, 260) || `Delivery status updated to ${nextStatus.replace(/_/g, ' ')}.`;
 
+  let requestStatusBefore: string | null = request.status || null;
+  let partnerVerificationStatus: string | null = null;
+  const writesAttempted: WriteAttemptLog[] = [];
+
   try {
     await runTransaction(db, async (tx) => {
+      writesAttempted.length = 0;
       const reqRef = doc(db, 'deliveryRequests', request.id);
-      const reqSnap = await tx.get(reqRef);
+      const partnerRef = doc(db, 'deliveryPartners', authDiag.uid);
+      const assignRef = doc(db, 'deliveryAssignments', request.id);
+      const shipmentRef = shipmentId ? doc(db, 'shipments', shipmentId) : null;
+
+      const [reqSnap, partnerSnap, assignSnap, shipmentSnap] = await Promise.all([
+        tx.get(reqRef),
+        tx.get(partnerRef),
+        tx.get(assignRef),
+        shipmentRef ? tx.get(shipmentRef) : Promise.resolve(null),
+      ]);
+
       if (!reqSnap.exists()) throw new Error('Delivery request not found.');
       const current = reqSnap.data() as DeliveryRequest;
+      requestStatusBefore = current.status || null;
+
+      partnerVerificationStatus = partnerSnap.exists()
+        ? String((partnerSnap.data() as DeliveryPartner).verificationStatus || '')
+        : null;
 
       const isAdmin = isAdminRole(actor.role) || actor.role === 'delivery_manager';
-      const isAssignedPartner = current.assignedPartnerId === actor.uid;
+      const isApprovedPartner = partnerSnap.exists() && partnerVerificationStatus === 'approved';
+      const isAssignedPartner = current.assignedPartnerId === authDiag.uid;
 
-      if (!isAdmin && !isAssignedPartner) {
-        throw new Error('Only the assigned partner or an authorized administrator can update this delivery.');
+      if (!isAdmin && !(isApprovedPartner && isAssignedPartner)) {
+        throw new Error('Only the assigned approved delivery partner or an authorized administrator can update this delivery.');
       }
 
-      const allowedNext = VALID_TRANSITIONS[current.status] || [];
-      if (!allowedNext.includes(nextStatus) && !isAdmin) {
+      const allowedNext = isAdmin
+        ? VALID_TRANSITIONS[current.status] || []
+        : PARTNER_ALLOWED_TRANSITIONS[current.status] || [];
+      if (!allowedNext.includes(nextStatus)) {
         throw new Error(`Invalid transition from ${current.status} to ${nextStatus}.`);
       }
 
-      const shipmentRef = shipmentId ? doc(db, 'shipments', shipmentId) : null;
-      const shipmentSnap = shipmentRef ? await tx.get(shipmentRef) : null;
-
-      const updates: Record<string, unknown> = {
+      const reqUpdates: Record<string, unknown> = {
         status: nextStatus,
         updatedAt: now,
       };
       if (extra?.failureReason !== undefined) {
-        updates.failureReason = extra.failureReason.trim().slice(0, 260);
+        reqUpdates.failureReason = extra.failureReason.trim().slice(0, 260);
       }
       if (extra?.otpVerified !== undefined) {
-        updates.otpVerified = extra.otpVerified;
+        reqUpdates.otpVerified = extra.otpVerified;
       }
-
-      tx.update(reqRef, updates);
+      writesAttempted.push({ collection: 'deliveryRequests', operation: 'update', path: `deliveryRequests/${request.id}`, changedFields: Object.keys(reqUpdates) });
+      tx.update(reqRef, reqUpdates);
 
       if (current.assignedPartnerId) {
-        tx.set(
-          doc(db, 'deliveryAssignments', request.id),
-          {
+        if (assignSnap.exists()) {
+          // Preserve immutable fields (`acceptedAt`, `partnerId`, `orderId`, `deliveryFee`, etc.)
+          const assignUpdate = {
+            status: nextStatus,
+            updatedAt: now,
+          };
+          writesAttempted.push({ collection: 'deliveryAssignments', operation: 'update', path: `deliveryAssignments/${request.id}`, changedFields: Object.keys(assignUpdate) });
+          tx.update(assignRef, assignUpdate);
+        } else {
+          // Safe backfill for an existing accepted assignment created before deliveryAssignments doc existed
+          const assignCreate = {
             requestId: request.id,
             orderId: current.orderId,
             sellerOrderId: current.sellerOrderId,
             partnerId: current.assignedPartnerId,
-            partnerName: current.assignedPartnerName || '',
-            partnerPhone: current.assignedPartnerPhone || '',
+            partnerName: (current.assignedPartnerName || '').slice(0, 120),
+            partnerPhone: (current.assignedPartnerPhone || '').slice(0, 20),
             customerId: current.customerId,
             sellerId: current.sellerId,
-            storeName: current.storeName || '',
+            storeName: (current.storeName || '').slice(0, 120),
             deliveryFee: Number(current.deliveryFee || 0),
             status: nextStatus,
+            acceptedAt: now,
             updatedAt: now,
-          },
-          { merge: true },
-        );
+          };
+          writesAttempted.push({ collection: 'deliveryAssignments', operation: 'create', path: `deliveryAssignments/${request.id}`, changedFields: Object.keys(assignCreate) });
+          tx.set(assignRef, assignCreate);
+        }
       }
 
       if (current.orderId) {
@@ -935,6 +1221,7 @@ export async function transitionDeliveryRequestStatus(
         else if (nextStatus === 'out_for_delivery') orderUpdate.orderStatus = 'Out for Delivery';
         else if (nextStatus === 'picked_up' || nextStatus === 'pickup_confirmed') orderUpdate.orderStatus = 'Picked Up';
         else if (nextStatus === 'cancelled') orderUpdate.orderStatus = 'Cancelled';
+        writesAttempted.push({ collection: 'orders', operation: 'update', path: `orders/${current.orderId}`, changedFields: Object.keys(orderUpdate) });
         tx.update(doc(db, 'orders', current.orderId), orderUpdate);
       }
 
@@ -944,22 +1231,26 @@ export async function transitionDeliveryRequestStatus(
         else if (nextStatus === 'out_for_delivery') sellerUpdate.status = 'Out for Delivery';
         else if (nextStatus === 'picked_up' || nextStatus === 'pickup_confirmed') sellerUpdate.status = 'Picked Up';
         else if (nextStatus === 'cancelled') sellerUpdate.status = 'Cancelled';
+        writesAttempted.push({ collection: 'sellerOrders', operation: 'update', path: `sellerOrders/${current.sellerOrderId}`, changedFields: Object.keys(sellerUpdate) });
         tx.update(doc(db, 'sellerOrders', current.sellerOrderId), sellerUpdate);
       }
 
       if (shipmentRef && shipmentSnap?.exists()) {
         const prevHistory = Array.isArray(shipmentSnap.data()?.history) ? shipmentSnap.data()?.history : [];
-        tx.update(shipmentRef, {
+        const shipUpdate = {
           status: nextStatus,
           history: [
             ...prevHistory,
             { status: nextStatus, note: noteText, timestamp: new Date().toISOString() },
           ],
           updatedAt: now,
-        });
+        };
+        writesAttempted.push({ collection: 'shipments', operation: 'update', path: `shipments/${shipmentId}`, changedFields: Object.keys(shipUpdate) });
+        tx.update(shipmentRef, shipUpdate);
       }
 
-      tx.set(doc(db, 'trackingEvents', makeEventId('trk')), {
+      const trkId = makeEventId('trk');
+      const trkPayload = {
         orderId: current.orderId,
         sellerOrderId: current.sellerOrderId,
         requestId: request.id,
@@ -968,27 +1259,18 @@ export async function transitionDeliveryRequestStatus(
         assignedPartnerId: current.assignedPartnerId || null,
         status: nextStatus,
         note: noteText,
-        updatedBy: actor.uid,
+        updatedBy: authDiag.uid,
         location: null,
         timestamp: now,
-      });
-
-      if (current.customerId) {
-        tx.set(doc(db, 'notifications', makeEventId('ntf')), {
-          userId: current.customerId,
-          title: `Order ${current.orderNumber}: ${nextStatus.replace(/_/g, ' ')}`,
-          message: noteText,
-          type: 'order_status',
-          read: false,
-          orderId: current.orderId,
-          deliveryRequestId: request.id,
-          createdAt: now,
-        });
-      }
+      };
+      writesAttempted.push({ collection: 'trackingEvents', operation: 'create', path: `trackingEvents/${trkId}`, changedFields: Object.keys(trkPayload) });
+      tx.set(doc(db, 'trackingEvents', trkId), trkPayload);
 
       if (isAdmin) {
-        tx.set(doc(db, 'auditLogs', makeEventId('aud')), {
-          actorUid: actor.uid,
+        const audId = makeEventId('aud');
+        writesAttempted.push({ collection: 'auditLogs', operation: 'create', path: `auditLogs/${audId}`, changedFields: ['actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt'] });
+        tx.set(doc(db, 'auditLogs', audId), {
+          actorUid: authDiag.uid,
           actorEmail: actor.email.slice(0, 160),
           action: `delivery_status_${nextStatus}`,
           entityType: 'deliveryRequests',
@@ -999,6 +1281,16 @@ export async function transitionDeliveryRequestStatus(
       }
     });
 
+    // Non-blocking customer notification (runs after atomic commit)
+    await sendOrderNotificationBestEffort({
+      userId: request.customerId,
+      title: `Order ${request.orderNumber}: ${nextStatus.replace(/_/g, ' ')}`,
+      message: noteText,
+      type: 'order_status',
+      orderId: request.orderId,
+      deliveryRequestId: request.id,
+    });
+
     await notifyEcommerceSync(request.orderId, request.orderNumber, nextStatus, noteText);
     await publishTrackingSnapshot({
       orderId: request.orderId,
@@ -1007,6 +1299,26 @@ export async function transitionDeliveryRequestStatus(
       partnerName: request.assignedPartnerName,
     });
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (
+      rawMsg.includes('Only the assigned approved delivery partner') ||
+      rawMsg.includes('Invalid transition') ||
+      rawMsg.includes('Delivery request not found')
+    ) {
+      throw err;
+    }
+    logDeliveryWriteDiagnostic({
+      functionName: 'transitionDeliveryRequestStatus',
+      requestId: request.id,
+      uid: authDiag.uid,
+      emailVerifiedProp: authDiag.emailVerifiedProp,
+      emailVerifiedClaim: authDiag.emailVerifiedClaim,
+      partnerVerificationStatus,
+      requestStatusBefore,
+      targetStatus: nextStatus,
+      writesAttempted,
+      err,
+    });
     handleFirestoreError(err, OperationType.UPDATE, `deliveryRequests/${request.id}`);
   }
 }
@@ -1017,15 +1329,22 @@ export async function transitionDeliveryRequestStatus(
  */
 export async function reconcileConfirmedOrders(
   actor: UserProfile,
-): Promise<{ checked: number; created: number; skippedIneligible: number; alreadySynced: number }> {
+): Promise<{
+  checked: number;
+  created: number;
+  skippedIneligible: number;
+  alreadySynced: number;
+  assignmentsBackfilled: number;
+}> {
   if (!isAdminRole(actor.role)) {
     throw new Error('Only authorized administrators can reconcile orders.');
   }
 
-  const [ordersSnap, sellerOrdersSnap, shipmentsSnap] = await Promise.all([
+  const [ordersSnap, sellerOrdersSnap, shipmentsSnap, existingReqsSnap] = await Promise.all([
     getDocs(query(collection(db, 'orders'), limit(200))),
     getDocs(query(collection(db, 'sellerOrders'), limit(300))),
     getDocs(query(collection(db, 'shipments'), limit(300))),
+    getDocs(query(collection(db, 'deliveryRequests'), limit(300))),
   ]);
 
   const ordersById = new Map<string, AgriMartOrder>();
@@ -1040,6 +1359,7 @@ export async function reconcileConfirmedOrders(
   let created = 0;
   let skippedIneligible = 0;
   let alreadySynced = 0;
+  let assignmentsBackfilled = 0;
 
   for (const soDoc of sellerOrdersSnap.docs) {
     const so = { id: soDoc.id, ...(soDoc.data() as Omit<SellerOrder, 'id'>) };
@@ -1121,11 +1441,43 @@ export async function reconcileConfirmedOrders(
     else alreadySynced += 1;
   }
 
+  // Safely reconcile existing accepted deliveryRequests missing a deliveryAssignments/{id} doc
+  // (never duplicates requests, never overwrites acceptedAt, never deletes orders).
+  const activeStatuses = new Set(['accepted', 'partner_assigned', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']);
+  for (const reqDoc of existingReqsSnap.docs) {
+    const reqData = reqDoc.data() as DeliveryRequest;
+    if (!reqData.assignedPartnerId || !activeStatuses.has(reqData.status)) continue;
+    const backfilled = await runTransaction(db, async (tx) => {
+      const assignRef = doc(db, 'deliveryAssignments', reqDoc.id);
+      const assignSnap = await tx.get(assignRef);
+      if (assignSnap.exists()) return false;
+      const now = serverTimestamp();
+      tx.set(assignRef, {
+        requestId: reqDoc.id,
+        orderId: reqData.orderId || '',
+        sellerOrderId: reqData.sellerOrderId || '',
+        partnerId: reqData.assignedPartnerId,
+        partnerName: (reqData.assignedPartnerName || '').slice(0, 120),
+        partnerPhone: (reqData.assignedPartnerPhone || '').slice(0, 20),
+        customerId: reqData.customerId || '',
+        sellerId: reqData.sellerId || '',
+        storeName: (reqData.storeName || '').slice(0, 120),
+        deliveryFee: Number(reqData.deliveryFee || 0),
+        status: reqData.status,
+        acceptedAt: now,
+        updatedAt: now,
+      });
+      return true;
+    });
+    if (backfilled) assignmentsBackfilled += 1;
+  }
+
   return {
     checked: sellerOrdersSnap.size,
     created,
     skippedIneligible,
     alreadySynced,
+    assignmentsBackfilled,
   };
 }
 

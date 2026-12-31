@@ -64,7 +64,7 @@ export function isPartnerRole(role?: UserRole | string | null): boolean {
 
 export const DELIVERY_STATUS_LABELS: Record<DeliveryStatus, string> = {
   order_confirmed: 'Order Confirmed',
-  pending: 'Pending Assignment',
+  pending: 'Awaiting Partner',
   partner_assigned: 'Partner Assigned',
   accepted: 'Accepted',
   pickup_confirmed: 'Picked Up',

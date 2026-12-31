@@ -47,9 +47,15 @@ service cloud.firestore {
     }
 
     function isApprovedPartner() {
-      return isSignedIn()
+      return isVerified()
         && exists(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid))
         && get(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid)).data.verificationStatus == 'approved';
+    }
+
+    function isValidPartnerTransition(fromStatus, toStatus) {
+      return (fromStatus == 'accepted' && toStatus in ['pickup_confirmed', 'picked_up'])
+        || (fromStatus in ['pickup_confirmed', 'picked_up'] && toStatus in ['picked_up', 'out_for_delivery', 'delivered'])
+        || (fromStatus == 'out_for_delivery' && toStatus == 'delivered');
     }
 
     function isOptString(data, field, maxLen) {
@@ -206,40 +212,67 @@ service cloud.firestore {
 
     // ---- deliveryRequests (idempotent: dreq_{sellerOrderId}) ----
     match /deliveryRequests/{requestId} {
-      allow get: if isSignedIn() && (
+      allow get, list: if isSignedIn() && (
         isManagerOrAdmin()
         || resource.data.customerId == request.auth.uid
         || resource.data.sellerId == request.auth.uid
-        || resource.data.assignedPartnerId == request.auth.uid
-        || (isApprovedPartner() && resource.data.status == 'pending')
-      );
-      allow list: if isSignedIn() && (
-        isManagerOrAdmin()
-        || resource.data.customerId == request.auth.uid
-        || resource.data.sellerId == request.auth.uid
-        || resource.data.assignedPartnerId == request.auth.uid
-        || (isApprovedPartner() && resource.data.status == 'pending')
-      );
-      allow create: if isAdmin();
-      allow update: if isManagerOrAdmin()
+        || resource.data.get('assignedPartnerId', null) == request.auth.uid
         || (
           isApprovedPartner()
           && resource.data.status == 'pending'
-          && resource.data.assignedPartnerId == null
+          && resource.data.get('assignedPartnerId', null) in [null, '']
+        )
+      );
+      allow create: if isAdmin();
+      allow update: if isManagerOrAdmin()
+        // 1. Approved partner claiming an eligible unassigned 'pending' request (atomic race-safe)
+        || (
+          isApprovedPartner()
+          && resource.data.status == 'pending'
+          && resource.data.get('assignedPartnerId', null) in [null, '']
           && request.resource.data.assignedPartnerId == request.auth.uid
           && request.resource.data.status == 'accepted'
+          && request.resource.data.updatedAt == request.time
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'status', 'updatedAt'
           ])
         )
+        // 2. Pre-assigned approved partner accepting a legacy 'partner_assigned' request
         || (
           isApprovedPartner()
-          && resource.data.assignedPartnerId == request.auth.uid
-          && resource.data.status != 'delivered'
-          && resource.data.status != 'cancelled'
+          && resource.data.status == 'partner_assigned'
+          && resource.data.get('assignedPartnerId', null) == request.auth.uid
+          && request.resource.data.assignedPartnerId == request.auth.uid
+          && request.resource.data.status == 'accepted'
+          && request.resource.data.updatedAt == request.time
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone',
-            'rejectedBy', 'otpHash', 'otpSalt', 'otpVerified', 'failureReason', 'updatedAt'
+            'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'status', 'updatedAt'
+          ])
+        )
+        // 3. Assigned approved partner performing valid forward status transitions or OTP fields
+        || (
+          isApprovedPartner()
+          && resource.data.get('assignedPartnerId', null) == request.auth.uid
+          && request.resource.data.assignedPartnerId == request.auth.uid
+          && request.resource.data.updatedAt == request.time
+          && (
+            isValidPartnerTransition(resource.data.status, request.resource.data.status)
+            || request.resource.data.status == resource.data.status
+          )
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'otpHash', 'otpSalt', 'otpVerified', 'failureReason', 'updatedAt'
+          ])
+        )
+        // 4. Assigned approved partner declining a 'partner_assigned' request back to 'pending'
+        || (
+          isApprovedPartner()
+          && resource.data.status == 'partner_assigned'
+          && resource.data.get('assignedPartnerId', null) == request.auth.uid
+          && request.resource.data.assignedPartnerId == null
+          && request.resource.data.status == 'pending'
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'rejectedBy', 'status', 'updatedAt'
           ])
         );
       allow delete: if isAdmin();
@@ -253,12 +286,28 @@ service cloud.firestore {
         || resource.data.customerId == request.auth.uid
         || resource.data.sellerId == request.auth.uid
       );
-      allow create, update: if isManagerOrAdmin()
-        || (isApprovedPartner() && request.resource.data.partnerId == request.auth.uid);
+      allow create: if isManagerOrAdmin()
+        || (
+          isApprovedPartner()
+          && request.resource.data.requestId == requestId
+          && request.resource.data.partnerId == request.auth.uid
+          && request.resource.data.status in ['accepted', 'picked_up', 'pickup_confirmed', 'out_for_delivery', 'delivered']
+          && request.resource.data.acceptedAt == request.time
+          && request.resource.data.updatedAt == request.time
+        );
+      allow update: if isManagerOrAdmin()
+        || (
+          isApprovedPartner()
+          && resource.data.partnerId == request.auth.uid
+          && request.resource.data.partnerId == resource.data.partnerId
+          && request.resource.data.acceptedAt == resource.data.acceptedAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        );
       allow delete: if isAdmin();
     }
 
-    // ---- orders (preserve customer read-own; delivery updates only delivery status fields) ----
+    // ---- orders (preserve customer read-own; protect all financial/customer/seller fields) ----
     match /orders/{orderId} {
       allow get, list: if isSignedIn() && (
         isManagerOrAdmin()
@@ -272,13 +321,18 @@ service cloud.firestore {
             resource.data.get('assignedPartnerId', null) == request.auth.uid
             || resource.data.get('assignedPartnerId', null) in [null, '']
           )
+          && (
+            request.resource.data.get('assignedPartnerId', null) == request.auth.uid
+            || request.resource.data.get('assignedPartnerId', null) == null
+          )
+          && request.resource.data.updatedAt == request.time
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'deliveryStatus', 'orderStatus', 'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'updatedAt'
           ])
         );
     }
 
-    // ---- sellerOrders ----
+    // ---- sellerOrders (protect subtotal, commission, sellerId, customerId, items) ----
     match /sellerOrders/{sellerOrderId} {
       allow get, list: if isSignedIn() && (
         isManagerOrAdmin()
@@ -293,46 +347,62 @@ service cloud.firestore {
             resource.data.get('deliveryPartnerId', null) == request.auth.uid
             || resource.data.get('deliveryPartnerId', null) in [null, '']
           )
+          && request.resource.data.updatedAt == request.time
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'deliveryPartnerId', 'deliveryPartnerName', 'deliveryPartnerPhone', 'status', 'updatedAt'
           ])
         );
     }
 
-    // ---- shipments ----
+    // ---- shipments (enforce partner ownership on update) ----
     match /shipments/{shipmentId} {
       allow get, list: if isSignedIn() && (
         isManagerOrAdmin()
         || resource.data.customerId == request.auth.uid
         || resource.data.sellerId == request.auth.uid
-        || (isApprovedPartner() && resource.data.deliveryPartnerId == request.auth.uid)
+        || (isApprovedPartner() && resource.data.get('deliveryPartnerId', null) == request.auth.uid)
       );
       allow update: if isManagerOrAdmin()
         || (
           isApprovedPartner()
+          && (
+            resource.data.get('deliveryPartnerId', null) == request.auth.uid
+            || resource.data.get('deliveryPartnerId', null) in [null, '']
+          )
+          && request.resource.data.updatedAt == request.time
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'deliveryPartnerId', 'deliveryPartnerName', 'status', 'history', 'updatedAt'
           ])
         );
     }
 
-    // ---- trackingEvents ----
+    // ---- trackingEvents (immutable timeline; read-only for customers) ----
     match /trackingEvents/{eventId} {
       allow get, list: if isSignedIn() && (
         isManagerOrAdmin()
         || resource.data.customerId == request.auth.uid
         || resource.data.sellerId == request.auth.uid
-        || resource.data.assignedPartnerId == request.auth.uid
+        || resource.data.get('assignedPartnerId', null) == request.auth.uid
       );
       allow create: if isManagerOrAdmin()
-        || (isApprovedPartner() && request.resource.data.updatedBy == request.auth.uid);
+        || (
+          isApprovedPartner()
+          && request.resource.data.updatedBy == request.auth.uid
+          && request.resource.data.timestamp == request.time
+          && request.resource.data.get('assignedPartnerId', null) in [request.auth.uid, null]
+        );
       allow update, delete: if false;
     }
 
     // ---- notifications ----
     match /notifications/{notificationId} {
       allow get, list: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
-      allow create: if isManagerOrAdmin() || isApprovedPartner();
+      allow create: if isManagerOrAdmin()
+        || (
+          isApprovedPartner()
+          && request.resource.data.type in ['order_status', 'delivery_request']
+          && request.resource.data.createdAt == request.time
+        );
       allow update: if isSignedIn()
         && resource.data.userId == request.auth.uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
