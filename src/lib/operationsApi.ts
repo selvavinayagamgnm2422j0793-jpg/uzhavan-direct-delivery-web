@@ -169,12 +169,15 @@ function logDeliveryWriteDiagnostic(payload: {
   emailVerifiedClaim: boolean;
   partnerVerificationStatus: string | null;
   userActive?: boolean;
+  assignedPartnerMatch?: boolean;
+  assignmentPartnerMatch?: boolean;
   requestStatusBefore: string | null;
   targetStatus: string | null;
   writesAttempted: WriteAttemptLog[];
   err: unknown;
 }): void {
   const errorCode = (payload.err as { code?: string })?.code || 'unknown';
+  const errorMessage = payload.err instanceof Error ? payload.err.message : String(payload.err);
   const lastWrite = payload.writesAttempted[payload.writesAttempted.length - 1] || null;
   // Safe development diagnostics: NEVER log credentials, tokens, passwords, or customer PII.
   console.error('[DeliveryOps] Write rejected', {
@@ -190,8 +193,15 @@ function logDeliveryWriteDiagnostic(payload: {
     emailVerifiedClaim: payload.emailVerifiedClaim,
     partnerVerificationStatus: payload.partnerVerificationStatus,
     ...(typeof payload.userActive === 'boolean' ? { userActive: payload.userActive } : {}),
+    ...(typeof payload.assignedPartnerMatch === 'boolean'
+      ? { assignedPartnerMatch: payload.assignedPartnerMatch }
+      : {}),
+    ...(typeof payload.assignmentPartnerMatch === 'boolean'
+      ? { assignmentPartnerMatch: payload.assignmentPartnerMatch }
+      : {}),
     writesAttempted: payload.writesAttempted,
     errorCode,
+    errorMessage: errorMessage.slice(0, 240),
   });
 }
 
@@ -933,16 +943,23 @@ export async function acceptDeliveryRequestAtomic(
     await runTransaction(db, async (tx) => {
       writesAttempted.length = 0;
       const reqRef = doc(db, 'deliveryRequests', request.id);
+      const userRef = doc(db, 'users', authDiag.uid);
       const partnerRef = doc(db, 'deliveryPartners', authDiag.uid);
       const assignRef = doc(db, 'deliveryAssignments', request.id);
       const shipmentRef = shipmentId ? doc(db, 'shipments', shipmentId) : null;
 
-      const [reqSnap, partnerSnap, assignSnap, shipmentSnap] = await Promise.all([
+      const [reqSnap, userSnap, partnerSnap, assignSnap, shipmentSnap] = await Promise.all([
         tx.get(reqRef),
+        tx.get(userRef),
         tx.get(partnerRef),
         tx.get(assignRef),
         shipmentRef ? tx.get(shipmentRef) : Promise.resolve(null),
       ]);
+
+      const active = isUserRecordActive(userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null);
+      if (!active) {
+        throw new Error('Your account is not active and cannot accept delivery orders.');
+      }
 
       partnerVerificationStatus = partnerSnap.exists()
         ? String((partnerSnap.data() as DeliveryPartner).verificationStatus || '')
@@ -1240,6 +1257,8 @@ export async function transitionDeliveryRequestStatus(
   let requestStatusBefore: string | null = request.status || null;
   let partnerVerificationStatus: string | null = null;
   let userActive = true;
+  let assignedPartnerMatch = false;
+  let assignmentPartnerMatch = true;
   let committedOrderId = request.orderId || '';
   let committedSellerOrderId = request.sellerOrderId || '';
   let committedByAdmin = false;
@@ -1279,9 +1298,18 @@ export async function transitionDeliveryRequestStatus(
       committedByAdmin = isAdmin;
       const isApprovedPartner = partnerSnap.exists() && partnerVerificationStatus === 'approved';
       const isAssignedPartner = current.assignedPartnerId === authDiag.uid;
+      assignedPartnerMatch = isAssignedPartner;
 
       if (!isAdmin && !(isApprovedPartner && isAssignedPartner)) {
         throw new Error('Only the assigned approved delivery partner or an authorized administrator can update this delivery.');
+      }
+
+      if (assignSnap.exists()) {
+        const existingAssignPartnerId = String(assignSnap.data()?.partnerId || '');
+        assignmentPartnerMatch = existingAssignPartnerId === authDiag.uid;
+        if (!isAdmin && !assignmentPartnerMatch) {
+          throw new Error('Delivery assignment partner ID does not match the authenticated partner.');
+        }
       }
 
       const allowedNext = isAdmin
@@ -1364,12 +1392,12 @@ export async function transitionDeliveryRequestStatus(
 
       const trkId = makeEventId('trk');
       const trkPayload = {
-        orderId: current.orderId,
-        sellerOrderId: current.sellerOrderId,
+        orderId: String(current.orderId || ''),
+        sellerOrderId: String(current.sellerOrderId || ''),
         requestId: request.id,
-        customerId: current.customerId,
-        sellerId: current.sellerId,
-        assignedPartnerId: current.assignedPartnerId || null,
+        customerId: String(current.customerId || ''),
+        sellerId: String(current.sellerId || ''),
+        assignedPartnerId: current.assignedPartnerId || authDiag.uid,
         status: nextStatus,
         note: noteText,
         updatedBy: authDiag.uid,
@@ -1437,6 +1465,7 @@ export async function transitionDeliveryRequestStatus(
     const rawMsg = err instanceof Error ? err.message : String(err);
     if (
       rawMsg.includes('Only the assigned approved delivery partner') ||
+      rawMsg.includes('Delivery assignment partner ID does not match') ||
       rawMsg.includes('Invalid status transition') ||
       rawMsg.includes('Your account is not active') ||
       rawMsg.includes('Delivery request not found')
@@ -1451,6 +1480,8 @@ export async function transitionDeliveryRequestStatus(
       emailVerifiedClaim: authDiag.emailVerifiedClaim,
       partnerVerificationStatus,
       userActive,
+      assignedPartnerMatch,
+      assignmentPartnerMatch,
       requestStatusBefore,
       targetStatus: nextStatus,
       writesAttempted,
@@ -1686,20 +1717,126 @@ export async function updatePartnerLiveLocation(
   lng: number,
   speedKmh?: number,
   heading?: number,
+  options?: { isAdmin?: boolean },
 ): Promise<void> {
-  const safeId = sanitizeId(partnerId);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    throw new Error('Invalid GPS coordinates.');
+  }
+
+  const authDiag = await ensureAuthenticatedActor(partnerId);
+  const safeId = sanitizeId(authDiag.uid);
+  const now = serverTimestamp();
+
+  // 1. Write live telemetry to `deliveryLocations/{uid}` for the Delivery Website dispatch map.
   try {
     await setDoc(doc(db, 'deliveryLocations', safeId), {
       partnerId: safeId,
       requestId,
       lat,
       lng,
-      ...(typeof heading === 'number' ? { heading } : {}),
-      ...(typeof speedKmh === 'number' ? { speedKmh } : {}),
-      updatedAt: serverTimestamp(),
+      ...(typeof heading === 'number' && Number.isFinite(heading) ? { heading } : {}),
+      ...(typeof speedKmh === 'number' && Number.isFinite(speedKmh) ? { speedKmh } : {}),
+      updatedAt: now,
     });
   } catch (err) {
+    logDeliveryWriteDiagnostic({
+      functionName: 'updatePartnerLiveLocation:deliveryLocations',
+      requestId,
+      uid: authDiag.uid,
+      emailVerifiedProp: authDiag.emailVerifiedProp,
+      emailVerifiedClaim: authDiag.emailVerifiedClaim,
+      partnerVerificationStatus: null,
+      requestStatusBefore: null,
+      targetStatus: null,
+      writesAttempted: [
+        {
+          collection: 'deliveryLocations',
+          operation: 'update',
+          path: `deliveryLocations/${safeId}`,
+          changedFields: ['partnerId', 'requestId', 'lat', 'lng', 'updatedAt'],
+        },
+      ],
+      err,
+    });
     handleFirestoreError(err, OperationType.WRITE, `deliveryLocations/${safeId}`);
+  }
+
+  // 2. Sync ONLY `liveLocation` and `updatedAt` onto `deliveryRequests/{requestId}` so AgriMart's
+  //    Customer Tracking Dashboard shows real-time partner coordinates (read-only for customers).
+  if (!requestId) return;
+  let requestStatusBefore: string | null = null;
+  let partnerVerificationStatus: string | null = null;
+  let userActive = true;
+  let assignedPartnerMatch = false;
+  const writesAttempted: WriteAttemptLog[] = [];
+
+  try {
+    await runTransaction(db, async (tx) => {
+      writesAttempted.length = 0;
+      const reqRef = doc(db, 'deliveryRequests', requestId);
+      const userRef = doc(db, 'users', authDiag.uid);
+      const partnerRef = doc(db, 'deliveryPartners', authDiag.uid);
+      const [reqSnap, userSnap, partnerSnap] = await Promise.all([
+        tx.get(reqRef),
+        tx.get(userRef),
+        tx.get(partnerRef),
+      ]);
+      if (!reqSnap.exists()) return;
+      const current = reqSnap.data() as DeliveryRequest;
+      requestStatusBefore = current.status || null;
+
+      const activeStatuses = new Set(['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery']);
+      if (!activeStatuses.has(current.status)) return;
+
+      userActive = isUserRecordActive(userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null);
+      if (!userActive) return;
+
+      partnerVerificationStatus = partnerSnap.exists()
+        ? String((partnerSnap.data() as DeliveryPartner).verificationStatus || '')
+        : null;
+      assignedPartnerMatch = current.assignedPartnerId === authDiag.uid;
+
+      const canUpdate =
+        Boolean(options?.isAdmin) ||
+        (partnerSnap.exists() && partnerVerificationStatus === 'approved' && assignedPartnerMatch);
+      if (!canUpdate) return;
+
+      const gpsUpdate = {
+        liveLocation: {
+          lat,
+          lng,
+          ...(typeof heading === 'number' && Number.isFinite(heading) ? { heading } : {}),
+          ...(typeof speedKmh === 'number' && Number.isFinite(speedKmh) ? { speedKmh } : {}),
+          updatedAt: new Date().toISOString(),
+        },
+        updatedAt: now,
+      };
+      writesAttempted.push({
+        collection: 'deliveryRequests',
+        operation: 'update',
+        path: `deliveryRequests/${requestId}`,
+        changedFields: Object.keys(gpsUpdate),
+      });
+      tx.update(reqRef, gpsUpdate);
+    });
+  } catch (err) {
+    // Non-blocking: deliveryLocations succeeded so the dispatch map stays live even if
+    // the deployed rule on deliveryRequests does not yet permit same-status liveLocation updates.
+    logDeliveryWriteDiagnostic({
+      functionName: 'updatePartnerLiveLocation:deliveryRequests',
+      requestId,
+      uid: authDiag.uid,
+      emailVerifiedProp: authDiag.emailVerifiedProp,
+      emailVerifiedClaim: authDiag.emailVerifiedClaim,
+      partnerVerificationStatus,
+      userActive,
+      assignedPartnerMatch,
+      requestStatusBefore,
+      targetStatus: requestStatusBefore,
+      writesAttempted,
+      err,
+    });
+    console.warn('[DeliveryOps] liveLocation mirror onto deliveryRequests skipped; publish updated rule to enable real-time customer map coordinates.');
   }
 }
 

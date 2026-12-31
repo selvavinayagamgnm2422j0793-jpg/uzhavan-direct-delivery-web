@@ -290,18 +290,30 @@ service cloud.firestore {
           ])
         )
         // 3. Assigned approved partner performing strict sequential forward status transition
+        //    OR updating liveLocation on an active assigned delivery.
         //    Permitted fields ONLY: status, liveLocation (optional), updatedAt
         || (
           isActiveUser()
           && isApprovedDeliveryPartner()
           && resource.data.get('assignedPartnerId', null) == request.auth.uid
           && request.resource.data.assignedPartnerId == request.auth.uid
-          && isValidPartnerTransition(resource.data.status, request.resource.data.status)
           && isValidDeliveryRequest(request.resource.data)
           && request.resource.data.updatedAt == request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'liveLocation', 'updatedAt'
-          ])
+          && (
+            (
+              isValidPartnerTransition(resource.data.status, request.resource.data.status)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'status', 'liveLocation', 'updatedAt'
+              ])
+            )
+            || (
+              request.resource.data.status == resource.data.status
+              && resource.data.status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery']
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'liveLocation', 'updatedAt'
+              ])
+            )
+          )
         )
         // 4. Assigned approved partner declining a 'partner_assigned' request back to 'pending'
         || (
@@ -320,7 +332,15 @@ service cloud.firestore {
 
     // ---- deliveryAssignments ----
     match /deliveryAssignments/{requestId} {
-      allow get, list: if isSignedIn() && (
+      // Handle missing docs cleanly (`resource == null`) so atomic `tx.get` checks never throw permission-denied.
+      allow get: if isSignedIn() && (
+        isManagerOrAdmin()
+        || (isApprovedDeliveryPartner() && resource == null)
+        || resource.data.partnerId == request.auth.uid
+        || resource.data.customerId == request.auth.uid
+        || resource.data.sellerId == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
         isManagerOrAdmin()
         || resource.data.partnerId == request.auth.uid
         || resource.data.customerId == request.auth.uid
@@ -328,11 +348,13 @@ service cloud.firestore {
       );
       allow create: if isManagerOrAdmin()
         || (
-          isApprovedPartner()
+          isActiveUser()
+          && isApprovedDeliveryPartner()
           && request.resource.data.requestId == requestId
           && request.resource.data.partnerId == request.auth.uid
-          && request.resource.data.status in ['accepted', 'picked_up', 'pickup_confirmed', 'out_for_delivery', 'delivered']
+          && request.resource.data.status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
           && request.resource.data.acceptedAt == request.time
+          && (!('completedAt' in request.resource.data) || (request.resource.data.status == 'delivered' && request.resource.data.completedAt == request.time))
           && request.resource.data.updatedAt == request.time
         );
       allow update: if isManagerOrAdmin()
@@ -341,8 +363,11 @@ service cloud.firestore {
           && isApprovedDeliveryPartner()
           && resource.data.partnerId == request.auth.uid
           && request.resource.data.partnerId == resource.data.partnerId
-          && request.resource.data.acceptedAt == resource.data.acceptedAt
-          && request.resource.data.status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
+          && (!('acceptedAt' in resource.data) || request.resource.data.acceptedAt == resource.data.acceptedAt)
+          && (
+            isValidPartnerTransition(resource.data.status, request.resource.data.status)
+            || request.resource.data.status == resource.data.status
+          )
           && (
             !request.resource.data.diff(resource.data).affectedKeys().hasAny(['completedAt'])
             || (request.resource.data.status == 'delivered' && request.resource.data.completedAt == request.time)
@@ -446,6 +471,14 @@ service cloud.firestore {
           && request.resource.data.timestamp == request.time
           && request.resource.data.status in ['pending', 'accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
           && request.resource.data.note is string && request.resource.data.note.size() <= 260
+          && (
+            request.resource.data.location == null
+            || (
+              request.resource.data.location is map
+              && request.resource.data.location.lat is number
+              && request.resource.data.location.lng is number
+            )
+          )
           && request.resource.data.get('assignedPartnerId', null) in [request.auth.uid, null]
         );
       allow update, delete: if false;

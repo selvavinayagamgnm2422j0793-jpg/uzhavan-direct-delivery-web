@@ -223,6 +223,13 @@ export interface DeliveryRequest {
   otpSalt?: string;
   otpVerified?: boolean;
   failureReason?: string;
+  liveLocation?: {
+    lat: number;
+    lng: number;
+    heading?: number;
+    speedKmh?: number;
+    updatedAt?: string | Timestamp;
+  } | null;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -242,6 +249,7 @@ export interface DeliveryAssignment {
   deliveryFee: number;
   status: DeliveryStatus;
   acceptedAt?: Timestamp;
+  completedAt?: Timestamp;
   updatedAt?: Timestamp;
 }
 

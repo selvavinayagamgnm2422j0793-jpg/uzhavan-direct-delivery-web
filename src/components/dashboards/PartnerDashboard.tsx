@@ -432,6 +432,7 @@ export function PartnerDashboard({
             pos.coords.longitude,
             pos.coords.speed ? Math.round(pos.coords.speed * 3.6) : undefined,
             pos.coords.heading ?? undefined,
+            { isAdmin: isAdminPreview },
           );
           setFeedback({
             kind: 'ok',
@@ -769,10 +770,14 @@ export function PartnerDashboard({
                     </Button>
                   )}
 
-                  <Button variant="secondary" disabled={busy} onClick={handlePublishGps}>
-                    <Navigation className="h-4 w-4" />
-                    Share Live GPS
-                  </Button>
+                  {['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery'].includes(
+                    selectedRequest.status,
+                  ) && (
+                    <Button variant="secondary" disabled={busy} onClick={handlePublishGps}>
+                      <Navigation className="h-4 w-4" />
+                      Share Live GPS
+                    </Button>
+                  )}
                 </div>
 
                 {selectedRequest.status === 'out_for_delivery' && (
