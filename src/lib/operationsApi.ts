@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   limit,
   query,
@@ -55,7 +56,7 @@ async function publishTrackingSnapshot(payload: {
 }): Promise<void> {
   try {
     const headers = await getAuthBearerHeaders();
-    await fetch('/api/tracking/publish', {
+    const res = await fetch('/api/tracking/publish', {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -69,8 +70,21 @@ async function publishTrackingSnapshot(payload: {
         lastLocation: payload.lastLocation ?? null,
       }),
     });
-  } catch {
+    if (!res.ok) {
+      console.warn('[DeliveryOps] Tracking snapshot publish returned non-OK response', {
+        endpoint: '/api/tracking/publish',
+        status: res.status,
+        orderId: payload.orderId,
+        deliveryStatus: payload.status,
+      });
+    }
+  } catch (err) {
     // Non-blocking cache update; Firestore remains the source of truth
+    console.warn('[DeliveryOps] Tracking snapshot publish unreachable', {
+      endpoint: '/api/tracking/publish',
+      orderId: payload.orderId,
+      errorName: err instanceof Error ? err.name : 'unknown',
+    });
   }
 }
 
@@ -82,13 +96,26 @@ async function notifyEcommerceSync(
 ): Promise<void> {
   try {
     const headers = await getAuthBearerHeaders();
-    await fetch('/api/ecommerce/sync-order-status', {
+    const res = await fetch('/api/ecommerce/sync-order-status', {
       method: 'POST',
       headers,
       body: JSON.stringify({ orderId, orderNumber, status, note }),
     });
-  } catch {
+    if (!res.ok) {
+      console.warn('[DeliveryOps] Ecommerce order sync returned non-OK response', {
+        endpoint: '/api/ecommerce/sync-order-status',
+        status: res.status,
+        orderId,
+        deliveryStatus: status,
+      });
+    }
+  } catch (err) {
     // Non-blocking webhook sync
+    console.warn('[DeliveryOps] Ecommerce order sync unreachable', {
+      endpoint: '/api/ecommerce/sync-order-status',
+      orderId,
+      errorName: err instanceof Error ? err.name : 'unknown',
+    });
   }
 }
 
@@ -151,8 +178,13 @@ async function ensureAuthenticatedActor(actorUid: string): Promise<{
       tokenResult = await currentUser.getIdTokenResult();
       emailVerifiedClaim = tokenResult.claims.email_verified === true;
     }
-  } catch {
-    emailVerifiedClaim = currentUser.emailVerified;
+  } catch (err) {
+    // Never trust local currentUser.emailVerified as proof of a verified JWT claim when token retrieval fails.
+    emailVerifiedClaim = false;
+    console.warn('[DeliveryOps] Unable to retrieve ID token claims; treating email_verified claim as false', {
+      uid: currentUser.uid,
+      errorCode: (err as { code?: string })?.code || 'unknown',
+    });
   }
   return {
     uid: currentUser.uid,
@@ -217,25 +249,32 @@ async function syncRelatedOrderDocsBestEffort(payload: {
   orderId?: string | null;
   sellerOrderId?: string | null;
   shipmentId?: string | null;
+  actorUid: string;
+  isAdmin: boolean;
   nextStatus: DeliveryStatus;
   noteText: string;
 }): Promise<void> {
   const now = serverTimestamp();
 
   if (payload.orderId) {
+    const orderRef = doc(db, 'orders', payload.orderId);
     const orderUpdate: Record<string, unknown> = {
       deliveryStatus: payload.nextStatus,
       updatedAt: now,
     };
+    // Do NOT mark orderStatus "Picked Up" on pickup_confirmed — wait until picked_up.
     if (payload.nextStatus === 'delivered') orderUpdate.orderStatus = 'Delivered';
     else if (payload.nextStatus === 'out_for_delivery') orderUpdate.orderStatus = 'Out for Delivery';
-    else if (payload.nextStatus === 'pickup_confirmed' || payload.nextStatus === 'picked_up') {
-      orderUpdate.orderStatus = 'Picked Up';
-    } else if (payload.nextStatus === 'cancelled') {
-      orderUpdate.orderStatus = 'Cancelled';
-    }
+    else if (payload.nextStatus === 'picked_up') orderUpdate.orderStatus = 'Picked Up';
+    else if (payload.nextStatus === 'cancelled') orderUpdate.orderStatus = 'Cancelled';
     try {
-      await updateDoc(doc(db, 'orders', payload.orderId), orderUpdate);
+      const orderSnap = await getDoc(orderRef);
+      if (orderSnap.exists()) {
+        const assignedOnOrder = String(orderSnap.data()?.assignedPartnerId || '');
+        if (payload.isAdmin || assignedOnOrder === payload.actorUid) {
+          await updateDoc(orderRef, orderUpdate);
+        }
+      }
     } catch (err) {
       console.warn('[DeliveryOps] Secondary order sync deferred', {
         projectId: FIREBASE_PROJECT_ID,
@@ -250,17 +289,21 @@ async function syncRelatedOrderDocsBestEffort(payload: {
   }
 
   if (payload.sellerOrderId) {
+    const sellerRef = doc(db, 'sellerOrders', payload.sellerOrderId);
     const sellerUpdate: Record<string, unknown> = { updatedAt: now };
     if (payload.nextStatus === 'delivered') sellerUpdate.status = 'Delivered';
     else if (payload.nextStatus === 'out_for_delivery') sellerUpdate.status = 'Out for Delivery';
-    else if (payload.nextStatus === 'pickup_confirmed' || payload.nextStatus === 'picked_up') {
-      sellerUpdate.status = 'Picked Up';
-    } else if (payload.nextStatus === 'cancelled') {
-      sellerUpdate.status = 'Cancelled';
-    }
+    else if (payload.nextStatus === 'picked_up') sellerUpdate.status = 'Picked Up';
+    else if (payload.nextStatus === 'cancelled') sellerUpdate.status = 'Cancelled';
     if (Object.keys(sellerUpdate).length > 1) {
       try {
-        await updateDoc(doc(db, 'sellerOrders', payload.sellerOrderId), sellerUpdate);
+        const sellerSnap = await getDoc(sellerRef);
+        if (sellerSnap.exists()) {
+          const partnerOnSeller = String(sellerSnap.data()?.deliveryPartnerId || '');
+          if (payload.isAdmin || partnerOnSeller === payload.actorUid) {
+            await updateDoc(sellerRef, sellerUpdate);
+          }
+        }
       } catch (err) {
         console.warn('[DeliveryOps] Secondary sellerOrder sync deferred', {
           projectId: FIREBASE_PROJECT_ID,
@@ -278,11 +321,16 @@ async function syncRelatedOrderDocsBestEffort(payload: {
   if (payload.shipmentId) {
     try {
       const shipRef = doc(db, 'shipments', payload.shipmentId);
-      const shipUpdate = {
-        status: payload.nextStatus,
-        updatedAt: now,
-      };
-      await updateDoc(shipRef, shipUpdate);
+      const shipSnap = await getDoc(shipRef);
+      if (shipSnap.exists()) {
+        const partnerOnShip = String(shipSnap.data()?.deliveryPartnerId || '');
+        if (payload.isAdmin || partnerOnShip === payload.actorUid) {
+          await updateDoc(shipRef, {
+            status: payload.nextStatus,
+            updatedAt: now,
+          });
+        }
+      }
     } catch (err) {
       console.warn('[DeliveryOps] Secondary shipment sync deferred', {
         projectId: FIREBASE_PROJECT_ID,
@@ -433,8 +481,11 @@ export async function submitPartnerApplication(payload: {
     await currentUser.getIdToken(true);
     const tokenResult = await currentUser.getIdTokenResult();
     emailVerifiedClaim = tokenResult.claims.email_verified === true;
-  } catch {
-    emailVerifiedClaim = currentUser.emailVerified;
+  } catch (tokenErr) {
+    emailVerifiedClaim = false;
+    console.warn('[DeliveryPartner] Failed to refresh ID token for email_verified claim check', {
+      code: (tokenErr as { code?: string })?.code || 'unknown',
+    });
   }
 
   if (!emailVerifiedClaim) {
@@ -1300,7 +1351,21 @@ export async function transitionDeliveryRequestStatus(
       const liveLoc = current.liveLocation;
 
       // Safe schema flags only (no PII, no customer contact/address info, no credentials)
+      const safeType = (v: unknown) =>
+        v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v;
       schemaCheck = {
+        assignExists: assignSnap.exists(),
+        assignStatus: assignData ? String(assignData.status || '') : null,
+        assignStatusMatchesRequest: assignData ? String(assignData.status || '') === String(current.status || '') : null,
+        assignHasAcceptedAt: assignData ? 'acceptedAt' in assignData && Boolean(assignData.acceptedAt) : null,
+        assignAcceptedAtType:
+          assignData && 'acceptedAt' in assignData
+            ? typeof (assignData.acceptedAt as { toDate?: unknown } | null)?.toDate === 'function'
+              ? 'timestamp'
+              : safeType(assignData.acceptedAt)
+            : 'missing',
+        userDocRole: userData ? String(userData.role || '') : null,
+        userDocStatus: userData ? String(userData.status || '') : null,
         reqHasOrderId: typeof current.orderId === 'string' && current.orderId.length > 0,
         reqHasSellerOrderId: typeof current.sellerOrderId === 'string' && current.sellerOrderId.length > 0,
         reqHasCustomerId: typeof current.customerId === 'string' && current.customerId.length > 0,
@@ -1312,13 +1377,46 @@ export async function transitionDeliveryRequestStatus(
           (typeof liveLoc === 'object' &&
             typeof liveLoc.lat === 'number' &&
             typeof liveLoc.lng === 'number'),
-        assignExists: assignSnap.exists(),
-        assignHasAcceptedAt: assignData ? 'acceptedAt' in assignData && Boolean(assignData.acceptedAt) : null,
-        assignStatus: assignData ? String(assignData.status || '') : null,
+        reqFieldTypes: {
+          orderId: safeType(current.orderId),
+          sellerOrderId: safeType(current.sellerOrderId),
+          customerId: safeType(current.customerId),
+          sellerId: safeType(current.sellerId),
+          assignedPartnerId: safeType(current.assignedPartnerId),
+          status: safeType(current.status),
+          deliveryFee: safeType(current.deliveryFee),
+          orderTotal: safeType(current.orderTotal),
+          paymentStatus: safeType(current.paymentStatus),
+        },
+        reqKeys: Object.keys(current).sort(),
+        assignKeys: assignData ? Object.keys(assignData).sort() : [],
         partnerDocKeys: partnerData ? Object.keys(partnerData).sort() : [],
-        userDocRole: userData ? String(userData.role || '') : null,
-        userDocStatus: userData ? String(userData.status || '') : null,
       };
+
+      if (!authDiag.emailVerifiedClaim) {
+        throw new Error('Your email verification claim is missing or could not be verified from your login token. Please sign out, verify your email, and sign in again.');
+      }
+
+      const hasValidReqIds =
+        typeof current.orderId === 'string' &&
+        current.orderId.length > 0 &&
+        typeof current.sellerOrderId === 'string' &&
+        current.sellerOrderId.length > 0 &&
+        typeof current.customerId === 'string' &&
+        current.customerId.length > 0 &&
+        typeof current.sellerId === 'string' &&
+        current.sellerId.length > 0;
+      if (!hasValidReqIds) {
+        throw new Error('This legacy delivery request is missing required order, seller, or customer IDs and cannot be updated safely.');
+      }
+
+      if (
+        'liveLocation' in current &&
+        liveLoc !== null &&
+        !(typeof liveLoc === 'object' && typeof liveLoc.lat === 'number' && typeof liveLoc.lng === 'number')
+      ) {
+        throw new Error('This delivery request contains an invalid liveLocation value and cannot be updated until repaired by an admin.');
+      }
 
       userActive = isUserRecordActive(userData);
       if (!userActive) {
@@ -1332,7 +1430,7 @@ export async function transitionDeliveryRequestStatus(
       const isAdmin = isAdminRole(actor.role) || actor.role === 'delivery_manager';
       committedByAdmin = isAdmin;
       const isApprovedPartner = partnerSnap.exists() && partnerVerificationStatus === 'approved';
-      const isAssignedPartner = current.assignedPartnerId === authDiag.uid;
+      const isAssignedPartner = typeof current.assignedPartnerId === 'string' && current.assignedPartnerId === authDiag.uid;
       assignedPartnerMatch = isAssignedPartner;
 
       if (!isAdmin && !(isApprovedPartner && isAssignedPartner)) {
@@ -1475,6 +1573,8 @@ export async function transitionDeliveryRequestStatus(
       orderId: committedOrderId,
       sellerOrderId: committedSellerOrderId,
       shipmentId: committedByAdmin || shipmentId ? shipmentId : null,
+      actorUid: authDiag.uid,
+      isAdmin: committedByAdmin,
       nextStatus,
       noteText,
     });
@@ -1503,6 +1603,9 @@ export async function transitionDeliveryRequestStatus(
       rawMsg.includes('Delivery assignment partner ID does not match') ||
       rawMsg.includes('Invalid status transition') ||
       rawMsg.includes('Your account is not active') ||
+      rawMsg.includes('Your email verification claim is missing') ||
+      rawMsg.includes('This legacy delivery request is missing required') ||
+      rawMsg.includes('invalid liveLocation value') ||
       rawMsg.includes('Delivery request not found')
     ) {
       throw err;

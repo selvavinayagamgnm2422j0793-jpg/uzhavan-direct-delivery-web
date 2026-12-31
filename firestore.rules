@@ -50,15 +50,19 @@ service cloud.firestore {
       return isSignedIn() && (
         !hasUserDoc()
         || (
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('active', true) != false
-          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isActive', true) != false
-          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('blocked', false) != true
-          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isBlocked', false) != true
-          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('suspended', false) != true
-          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('disabled', false) != true
-          && !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('status', 'active') in ['blocked', 'suspended', 'disabled', 'inactive'])
+          isActiveUserData(get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
         )
       );
+    }
+
+    function isActiveUserData(u) {
+      return u.get('active', true) != false
+        && u.get('isActive', true) != false
+        && u.get('blocked', false) != true
+        && u.get('isBlocked', false) != true
+        && u.get('suspended', false) != true
+        && u.get('disabled', false) != true
+        && !(u.get('status', 'active') in ['blocked', 'suspended', 'disabled', 'inactive']);
     }
 
     function isApprovedDeliveryPartner() {
@@ -95,6 +99,98 @@ service cloud.firestore {
           && data.liveLocation.lat is number
           && data.liveLocation.lng is number
         ))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPartnerTrackingEvent(data) {
+      return data.keys().hasAll([
+          'orderId', 'sellerOrderId', 'requestId', 'customerId', 'sellerId',
+          'assignedPartnerId', 'status', 'note', 'updatedBy', 'location', 'timestamp'
+        ])
+        && data.keys().hasOnly([
+          'orderId', 'sellerOrderId', 'requestId', 'customerId', 'sellerId',
+          'assignedPartnerId', 'status', 'note', 'updatedBy', 'location', 'timestamp'
+        ])
+        && data.requestId is string && data.requestId.size() >= 1 && data.requestId.size() <= 128
+        && data.updatedBy == request.auth.uid
+        && data.timestamp == request.time
+        && data.assignedPartnerId == request.auth.uid
+        && data.note is string && data.note.size() <= 260
+        && (
+          data.location == null
+          || (
+            data.location is map
+            && data.location.lat is number
+            && data.location.lng is number
+          )
+        )
+        && exists(/databases/$(database)/documents/deliveryRequests/$(data.requestId))
+        && existsAfter(/databases/$(database)/documents/deliveryRequests/$(data.requestId))
+        && matchesAssignedDeliveryRequest(
+          data,
+          get(/databases/$(database)/documents/deliveryRequests/$(data.requestId)).data,
+          getAfter(/databases/$(database)/documents/deliveryRequests/$(data.requestId)).data
+        );
+    }
+
+    function matchesAssignedDeliveryRequest(data, reqBefore, reqAfter) {
+      return reqAfter.get('assignedPartnerId', null) == request.auth.uid
+        && data.orderId == reqAfter.orderId
+        && data.sellerOrderId == reqAfter.sellerOrderId
+        && data.customerId == reqAfter.customerId
+        && data.sellerId == reqAfter.sellerId
+        && data.status == reqAfter.status
+        && (
+          isValidPartnerTransition(reqBefore.status, data.status)
+          || (
+            reqBefore.status == 'partner_assigned'
+            && reqBefore.get('assignedPartnerId', null) == request.auth.uid
+            && data.status == 'accepted'
+          )
+        );
+    }
+
+    function matchesDeliveryRequestAssignmentCreate(assignmentId, data) {
+      return existsAfter(/databases/$(database)/documents/deliveryRequests/$(assignmentId))
+        && isMatchingAssignmentCreateData(
+          assignmentId,
+          data,
+          getAfter(/databases/$(database)/documents/deliveryRequests/$(assignmentId)).data
+        );
+    }
+
+    function isMatchingAssignmentCreateData(assignmentId, data, reqAfter) {
+      return data.requestId == assignmentId
+        && data.partnerId == request.auth.uid
+        && reqAfter.get('assignedPartnerId', null) == request.auth.uid
+        && data.orderId == reqAfter.orderId
+        && data.sellerOrderId == reqAfter.sellerOrderId
+        && data.customerId == reqAfter.customerId
+        && data.sellerId == reqAfter.sellerId
+        && data.status == reqAfter.status
+        && data.deliveryFee == reqAfter.get('deliveryFee', 0)
+        && data.status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
+        && data.acceptedAt == request.time
+        && (!('completedAt' in data) || (data.status == 'delivered' && data.completedAt == request.time))
+        && data.updatedAt == request.time;
+    }
+
+    function matchesDeliveryRequestAssignmentUpdate(assignmentId, afterData) {
+      return existsAfter(/databases/$(database)/documents/deliveryRequests/$(assignmentId))
+        && getAfter(/databases/$(database)/documents/deliveryRequests/$(assignmentId)).data.get('assignedPartnerId', null) == request.auth.uid
+        && getAfter(/databases/$(database)/documents/deliveryRequests/$(assignmentId)).data.status == afterData.status;
+    }
+
+    function isValidDeliveryAssignment(data, assignmentId) {
+      return (!('requestId' in data) || data.requestId == assignmentId)
+        && data.partnerId is string && data.partnerId == request.auth.uid
+        && data.status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
+        && (!('orderId' in data) || (data.orderId is string && data.orderId.size() >= 1 && data.orderId.size() <= 128))
+        && (!('sellerOrderId' in data) || (data.sellerOrderId is string && data.sellerOrderId.size() >= 1 && data.sellerOrderId.size() <= 128))
+        && (!('customerId' in data) || (data.customerId is string && data.customerId.size() >= 1 && data.customerId.size() <= 128))
+        && (!('sellerId' in data) || (data.sellerId is string && data.sellerId.size() >= 1 && data.sellerId.size() <= 128))
+        && (!('acceptedAt' in data) || data.acceptedAt == null || data.acceptedAt is timestamp)
+        && (!('completedAt' in data) || data.completedAt is timestamp)
         && data.updatedAt is timestamp;
     }
 
@@ -290,15 +386,23 @@ service cloud.firestore {
           ])
         )
         // 3. Assigned approved partner performing strict sequential forward status transition
-        //    OR updating liveLocation on an active assigned delivery.
-        //    Permitted fields ONLY: status, liveLocation (optional), updatedAt
+        //    OR updating liveLocation on an active assigned delivery (blocked after delivered/cancelled).
+        //    Avoids full-document validation so legacy fields never block scoped status/GPS updates.
         || (
           isActiveUser()
           && isApprovedDeliveryPartner()
           && resource.data.get('assignedPartnerId', null) == request.auth.uid
-          && request.resource.data.assignedPartnerId == request.auth.uid
-          && isValidDeliveryRequest(request.resource.data)
+          && request.resource.data.assignedPartnerId == resource.data.assignedPartnerId
           && request.resource.data.updatedAt == request.time
+          && (
+            !('liveLocation' in request.resource.data)
+            || request.resource.data.liveLocation == null
+            || (
+              request.resource.data.liveLocation is map
+              && request.resource.data.liveLocation.lat is number
+              && request.resource.data.liveLocation.lng is number
+            )
+          )
           && (
             (
               isValidPartnerTransition(resource.data.status, request.resource.data.status)
@@ -331,7 +435,7 @@ service cloud.firestore {
     }
 
     // ---- deliveryAssignments ----
-    match /deliveryAssignments/{requestId} {
+    match /deliveryAssignments/{assignmentId} {
       // Handle missing docs cleanly (`resource == null`) so atomic `tx.get` checks never throw permission-denied.
       allow get: if isSignedIn() && (
         isManagerOrAdmin()
@@ -350,12 +454,8 @@ service cloud.firestore {
         || (
           isActiveUser()
           && isApprovedDeliveryPartner()
-          && request.resource.data.requestId == requestId
-          && request.resource.data.partnerId == request.auth.uid
-          && request.resource.data.status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
-          && request.resource.data.acceptedAt == request.time
-          && (!('completedAt' in request.resource.data) || (request.resource.data.status == 'delivered' && request.resource.data.completedAt == request.time))
-          && request.resource.data.updatedAt == request.time
+          && isValidDeliveryAssignment(request.resource.data, assignmentId)
+          && matchesDeliveryRequestAssignmentCreate(assignmentId, request.resource.data)
         );
       allow update: if isManagerOrAdmin()
         || (
@@ -364,10 +464,13 @@ service cloud.firestore {
           && resource.data.partnerId == request.auth.uid
           && request.resource.data.partnerId == resource.data.partnerId
           && (!('acceptedAt' in resource.data) || request.resource.data.acceptedAt == resource.data.acceptedAt)
+          && request.resource.data.status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
           && (
             isValidPartnerTransition(resource.data.status, request.resource.data.status)
             || request.resource.data.status == resource.data.status
+            || (resource.data.status == 'partner_assigned' && request.resource.data.status == 'pickup_confirmed')
           )
+          && matchesDeliveryRequestAssignmentUpdate(assignmentId, request.resource.data)
           && (
             !request.resource.data.diff(resource.data).affectedKeys().hasAny(['completedAt'])
             || (request.resource.data.status == 'delivered' && request.resource.data.completedAt == request.time)
@@ -459,27 +562,7 @@ service cloud.firestore {
         || (
           isActiveUser()
           && isApprovedDeliveryPartner()
-          && request.resource.data.keys().hasAll([
-            'orderId', 'sellerOrderId', 'requestId', 'customerId', 'sellerId',
-            'assignedPartnerId', 'status', 'note', 'updatedBy', 'location', 'timestamp'
-          ])
-          && request.resource.data.keys().hasOnly([
-            'orderId', 'sellerOrderId', 'requestId', 'customerId', 'sellerId',
-            'assignedPartnerId', 'status', 'note', 'updatedBy', 'location', 'timestamp'
-          ])
-          && request.resource.data.updatedBy == request.auth.uid
-          && request.resource.data.timestamp == request.time
-          && request.resource.data.status in ['pending', 'accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
-          && request.resource.data.note is string && request.resource.data.note.size() <= 260
-          && (
-            request.resource.data.location == null
-            || (
-              request.resource.data.location is map
-              && request.resource.data.location.lat is number
-              && request.resource.data.location.lng is number
-            )
-          )
-          && request.resource.data.get('assignedPartnerId', null) in [request.auth.uid, null]
+          && isValidPartnerTrackingEvent(request.resource.data)
         );
       allow update, delete: if false;
     }
