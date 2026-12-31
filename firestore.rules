@@ -56,11 +56,14 @@ service cloud.firestore {
       return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
     }
 
-    function isValidPartnerFields(data, partnerId) {
+    // Matches AgriMart's 10-field core `deliveryPartners` schema AND allows validated
+    // optional extended fields (`email`, `vehicleNumber`, `licenseNumber`, `uid`, etc.)
+    // when merged into the shared `ai-studio-f50a1f06-d37a-4df8-b60a-693e3c89fd7c` rules.
+    function isValidDeliveryPartner(data, partnerId) {
       return data.keys().hasAll([
-          'userId', 'fullName', 'email', 'phone',
-          'vehicleType', 'vehicleNumber', 'district', 'state',
-          'verificationStatus', 'createdAt', 'updatedAt'
+          'userId', 'fullName', 'phone', 'vehicleType',
+          'state', 'district', 'verificationStatus', 'isAvailable',
+          'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'uid', 'userId', 'fullName', 'email', 'phone',
@@ -72,17 +75,17 @@ service cloud.firestore {
         && data.userId == partnerId
         && (!('uid' in data) || data.uid == partnerId)
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isOptString(data, 'email', 160)
         && data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 20
         && data.vehicleType in ['bike', 'ev_scooter', 'ev_van', 'van', 'mini_truck', 'cold_van']
-        && data.vehicleNumber is string && data.vehicleNumber.size() >= 4 && data.vehicleNumber.size() <= 24
+        && isOptString(data, 'vehicleNumber', 24)
         && data.district is string && data.district.size() >= 2 && data.district.size() <= 80
         && data.state is string && data.state.size() >= 2 && data.state.size() <= 80
         && isOptString(data, 'serviceArea', 160)
         && isOptString(data, 'zoneId', 64)
         && isOptString(data, 'zoneName', 100)
         && isOptString(data, 'licenseNumber', 48)
-        && (!('isAvailable' in data) || data.isAvailable is bool)
+        && data.isAvailable is bool
         && (!('availability' in data) || data.availability in ['available', 'busy', 'offline'])
         && (!('activeJobsCount' in data) || (data.activeJobsCount is number && data.activeJobsCount >= 0 && data.activeJobsCount <= 100))
         && (!('completedDeliveries' in data) || (data.completedDeliveries is number && data.completedDeliveries >= 0 && data.completedDeliveries <= 100000))
@@ -129,27 +132,28 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(partnerId) && (request.auth.uid == partnerId || isManagerOrAdmin());
       allow list: if isManagerOrAdmin();
 
-      // Any authenticated user (including existing 'customer' accounts — no delivery role
-      // or approved status required) may create ONLY their own pending application.
-      allow create: if isSignedIn()
+      // Any email-verified authenticated user (including existing 'customer' accounts —
+      // no existing delivery role required) may create ONLY their own pending application.
+      allow create: if isVerified()
         && isValidId(partnerId)
         && request.auth.uid == partnerId
-        && isValidPartnerFields(request.resource.data, partnerId)
+        && isValidDeliveryPartner(request.resource.data, partnerId)
         && request.resource.data.verificationStatus == 'pending'
-        && (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false)
+        && request.resource.data.isAvailable == false
         && (!('availability' in request.resource.data) || request.resource.data.availability == 'offline')
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
 
       // Only verified administrators may approve, reject, or suspend applications.
-      // Owners may:
+      // Verified owners may:
       //   1. Toggle availability on an approved profile;
-      //   2. Edit details on a still-pending application (never verificationStatus);
-      //   3. Repair an incomplete legacy/partial doc missing verificationStatus/userId/createdAt/email
+      //   2. Update details or optional extended fields (`email`, `vehicleNumber`, `licenseNumber`)
+      //      on a still-pending application (never verificationStatus, never createdAt);
+      //   3. Repair an incomplete legacy/partial doc missing verificationStatus/userId/createdAt
       //      (forced back to 'pending' and offline — never self-approved or reset from rejected/suspended).
       allow update: if isAdmin()
         || (
-          isSignedIn()
+          isVerified()
           && isValidId(partnerId)
           && request.auth.uid == partnerId
           && request.resource.data.updatedAt == request.time
@@ -170,9 +174,9 @@ service cloud.firestore {
               && (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid)
               && request.resource.data.createdAt == resource.data.createdAt
               && request.resource.data.verificationStatus == 'pending'
-              && isValidPartnerFields(request.resource.data, partnerId)
+              && isValidDeliveryPartner(request.resource.data, partnerId)
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                'fullName', 'phone', 'vehicleType', 'vehicleNumber', 'district', 'state',
+                'fullName', 'email', 'phone', 'vehicleType', 'vehicleNumber', 'district', 'state',
                 'licenseNumber', 'isAvailable', 'availability', 'updatedAt'
               ])
             )
@@ -184,14 +188,13 @@ service cloud.firestore {
                   && (
                     !('userId' in resource.data)
                     || !('createdAt' in resource.data)
-                    || !('email' in resource.data)
                   )
                 )
               )
               && request.resource.data.verificationStatus == 'pending'
-              && (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false)
+              && request.resource.data.isAvailable == false
               && (!('availability' in request.resource.data) || request.resource.data.availability == 'offline')
-              && isValidPartnerFields(request.resource.data, partnerId)
+              && isValidDeliveryPartner(request.resource.data, partnerId)
               && (!('userId' in resource.data) || resource.data.userId == '' || request.resource.data.userId == resource.data.userId)
               && (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt)
             )

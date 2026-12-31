@@ -41,6 +41,7 @@ import {
 } from '../../lib/operationsApi';
 import { LiveDispatchMap } from '../LiveDispatchMap';
 import { Button, Input, Select } from '../ui/Button';
+import { useAuth } from '../../context/AuthContext';
 
 export function PartnerDashboard({
   actor,
@@ -76,25 +77,73 @@ export function PartnerDashboard({
   );
   const [avatarError, setAvatarError] = useState(false);
 
+  const {
+    emailVerified,
+    pendingPartnerDraft,
+    clearPendingPartnerDraft,
+    resendVerificationEmail,
+    refreshEmailVerification,
+  } = useAuth();
+
   const [applyForm, setApplyForm] = useState({
-    fullName: partnerProfile?.fullName || getUserDisplayName(actor),
-    phone: partnerProfile?.phone || actor.phone || '',
-    vehicleType: (partnerProfile?.vehicleType || 'bike') as VehicleType,
-    vehicleNumber: partnerProfile?.vehicleNumber || '',
-    district: partnerProfile?.district || '',
-    state: partnerProfile?.state || 'Tamil Nadu',
-    licenseNumber: partnerProfile?.licenseNumber || '',
+    fullName: pendingPartnerDraft?.fullName || partnerProfile?.fullName || getUserDisplayName(actor),
+    phone: pendingPartnerDraft?.phone || partnerProfile?.phone || actor.phone || '',
+    vehicleType: (pendingPartnerDraft?.vehicleType || partnerProfile?.vehicleType || 'bike') as VehicleType,
+    vehicleNumber: pendingPartnerDraft?.vehicleNumber || partnerProfile?.vehicleNumber || '',
+    district: pendingPartnerDraft?.district || partnerProfile?.district || '',
+    state: pendingPartnerDraft?.state || partnerProfile?.state || 'Tamil Nadu',
+    licenseNumber: pendingPartnerDraft?.licenseNumber || partnerProfile?.licenseNumber || '',
   });
+  const [verifying, setVerifying] = useState(false);
 
   const isApproved = partnerProfile?.verificationStatus === 'approved';
   const canOperate = isAdminPreview || isApproved;
+
+  const handleSendVerification = async () => {
+    setVerifying(true);
+    setFeedback(null);
+    try {
+      await resendVerificationEmail();
+      setFeedback({
+        kind: 'ok',
+        text: `Verification email sent to ${actor.email}. Open the link in your inbox, then click "I've Verified My Email".`,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not send verification email.',
+      });
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleCheckVerification = async () => {
+    setVerifying(true);
+    setFeedback(null);
+    try {
+      const ok = await refreshEmailVerification();
+      setFeedback(
+        ok
+          ? { kind: 'ok', text: 'Email verified and login token refreshed. You can submit your application now.' }
+          : { kind: 'error', text: 'Email is not verified yet. Please open the link sent to your inbox first.' },
+      );
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Unable to refresh verification status.',
+      });
+    } finally {
+      setVerifying(false);
+    }
+  };
 
   const handleApply = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setFeedback(null);
     try {
-      await submitPartnerApplication({
+      const result = await submitPartnerApplication({
         userId: actor.uid,
         email: actor.email,
         fullName: applyForm.fullName,
@@ -105,10 +154,13 @@ export function PartnerDashboard({
         state: applyForm.state,
         licenseNumber: applyForm.licenseNumber,
       });
+      clearPendingPartnerDraft();
       await onPartnerProfileUpdated();
       setFeedback({
         kind: 'ok',
-        text: 'Application submitted successfully. Please wait for administrator approval.',
+        text: result.extendedFieldsSynced
+          ? 'Application submitted successfully. Please wait for administrator approval.'
+          : 'Application submitted to AgriMart Delivery Partner Approvals (pending admin review). Optional extended fields (email, vehicle number, license number) require publishing the updated Firestore rule.',
       });
     } catch (err) {
       setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Unable to submit application.' });
@@ -132,6 +184,21 @@ export function PartnerDashboard({
               : 'Submit your vehicle details to join the AgriMart delivery network. Your existing customer account and order history remain preserved, and admin approval is required before accepting shipments.'}
           </p>
         </div>
+        {!emailVerified && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 space-y-2.5">
+            <p className="font-medium">
+              Email verification required before submitting to AgriMart ({actor.email}).
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" size="sm" variant="secondary" disabled={verifying} onClick={handleSendVerification}>
+                Send Verification Email
+              </Button>
+              <Button type="button" size="sm" disabled={verifying} onClick={handleCheckVerification}>
+                {verifying ? 'Checking…' : "I've Verified My Email"}
+              </Button>
+            </div>
+          </div>
+        )}
         {feedback && (
           <div
             className={`rounded-lg border px-4 py-2.5 text-xs font-medium ${
@@ -201,7 +268,7 @@ export function PartnerDashboard({
             onChange={(e) => setApplyForm({ ...applyForm, licenseNumber: e.target.value })}
             placeholder="Driving license number (optional)"
           />
-          <Button type="submit" disabled={busy} className="w-full">
+          <Button type="submit" disabled={busy || !emailVerified} className="w-full">
             {busy ? 'Submitting…' : 'Submit Application for Approval'}
           </Button>
         </form>
@@ -229,8 +296,10 @@ export function PartnerDashboard({
             : 'Your account is currently not permitted to accept delivery orders. Please contact the administrator.'}
         </p>
         <div className="pt-2 text-xs text-[#52605B] font-mono">
-          {partnerProfile.fullName} · {partnerProfile.vehicleNumber || '—'} ·{' '}
-          {[partnerProfile.district, partnerProfile.state].filter(Boolean).join(', ') || partnerProfile.serviceArea || '—'}
+          {partnerProfile.fullName} ·{' '}
+          {partnerProfile.vehicleNumber ||
+            (partnerProfile.vehicleType ? VEHICLE_LABELS[partnerProfile.vehicleType] : '—')}{' '}
+          · {[partnerProfile.district, partnerProfile.state].filter(Boolean).join(', ') || partnerProfile.serviceArea || '—'}
         </div>
         <Button variant="secondary" size="sm" onClick={() => onPartnerProfileUpdated()}>
           Refresh Status

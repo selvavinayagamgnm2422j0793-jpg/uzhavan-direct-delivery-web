@@ -12,7 +12,10 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  auth,
   db,
+  FIREBASE_PROJECT_ID,
+  FIRESTORE_DATABASE_ID,
   getAuthBearerHeaders,
   handleFirestoreError,
   OperationType,
@@ -113,12 +116,37 @@ async function findShipmentIdForSellerOrder(sellerOrderId: string): Promise<stri
   return null;
 }
 
+export interface PartnerApplicationResult {
+  partner: DeliveryPartner;
+  extendedFieldsSynced: boolean;
+  deferredFields: string[];
+}
+
+export class EmailVerificationRequiredError extends Error {
+  constructor(message?: string) {
+    super(
+      message ||
+        'Please verify your email address before submitting your delivery partner application. Open the verification link sent to your inbox, then click "I\'ve Verified My Email".',
+    );
+    this.name = 'EmailVerificationRequiredError';
+  }
+}
+
 /**
  * Self-registration / application for a Delivery Partner on the Delivery Website.
- * Document ID is strictly `auth.uid` (matching `uid` and `userId`).
- * Always sets `verificationStatus: 'pending'` — partners cannot self-approve.
- * Preserves existing `users/{uid}.role` (e.g. `'customer'`) so customer account
- * and AgriMart order history are never overwritten.
+ *
+ * Security & Schema Alignment with AgriMart (`tangential-yew-pdrm3` / `ai-studio-f50a1f06-d37a-4df8-b60a-693e3c89fd7c`):
+ * - Document ID is strictly the authenticated Firebase UID (`deliveryPartners/{auth.uid}`).
+ * - Reloads the user and force-refreshes the ID token so `request.auth.token.email_verified`
+ *   matches AgriMart's `isVerified()` security rule.
+ * - Phase 1 writes ONLY the exact 10 fields validated by AgriMart's existing `isValidDeliveryPartner()` rule:
+ *   `userId`, `fullName`, `phone`, `vehicleType`, `state`, `district`,
+ *   `verificationStatus` ('pending'), `isAvailable` (false), `createdAt`, `updatedAt`.
+ * - Preserves `createdAt` when updating an existing application.
+ * - Never overwrites `users/{uid}.role` (preserves customer account and order history).
+ * - Phase 2 attempts a non-blocking update for optional extended fields
+ *   (`email`, `vehicleNumber`, `licenseNumber`) so they persist automatically once the
+ *   merged `isValidDeliveryPartner()` rule is published, without failing core submission today.
  */
 export async function submitPartnerApplication(payload: {
   userId: string;
@@ -130,41 +158,105 @@ export async function submitPartnerApplication(payload: {
   district: string;
   state?: string;
   licenseNumber?: string;
-}): Promise<DeliveryPartner> {
-  const safeUid = sanitizeId(payload.userId);
+}): Promise<PartnerApplicationResult> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Please sign in before submitting your delivery partner application.');
+  }
+
+  const safeUid = sanitizeId(currentUser.uid);
+  if (payload.userId && sanitizeId(payload.userId) !== safeUid) {
+    throw new Error('Authenticated user mismatch. Please sign out and sign in again.');
+  }
+
   const fullName = payload.fullName.trim().slice(0, 120);
-  const email = payload.email.trim().toLowerCase().slice(0, 160);
+  const email = (currentUser.email || payload.email).trim().toLowerCase().slice(0, 160);
   const phone = payload.phone.trim().slice(0, 20);
   const vehicleNumber = payload.vehicleNumber.trim().toUpperCase().slice(0, 24);
   const district = payload.district.trim().slice(0, 80);
   const state = (payload.state || 'Tamil Nadu').trim().slice(0, 80);
   const licenseNumber = (payload.licenseNumber || '').trim().slice(0, 48);
 
-  if (!safeUid || fullName.length < 2 || !email.includes('@') || phone.length < 7 || vehicleNumber.length < 4 || district.length < 2 || state.length < 2) {
+  if (
+    !safeUid ||
+    fullName.length < 2 ||
+    !email.includes('@') ||
+    phone.length < 7 ||
+    vehicleNumber.length < 4 ||
+    district.length < 2 ||
+    state.length < 2
+  ) {
     throw new Error('Please fill in all required partner details accurately.');
+  }
+
+  // Ensure Firebase Auth email verification claim is refreshed BEFORE Firestore evaluates `isVerified()`.
+  try {
+    await currentUser.reload();
+  } catch {
+    // Offline/transient reload failure; continue to inspect current auth state
+  }
+
+  if (!currentUser.emailVerified) {
+    throw new EmailVerificationRequiredError();
+  }
+
+  let emailVerifiedClaim = false;
+  try {
+    await currentUser.getIdToken(true);
+    const tokenResult = await currentUser.getIdTokenResult();
+    emailVerifiedClaim = tokenResult.claims.email_verified === true;
+  } catch {
+    emailVerifiedClaim = currentUser.emailVerified;
+  }
+
+  if (!emailVerifiedClaim) {
+    throw new EmailVerificationRequiredError(
+      'Your email verification status has not updated in your login token yet. Please wait a few seconds and click "I\'ve Verified My Email" again.',
+    );
   }
 
   const now = serverTimestamp();
 
-  const partnerFields: Record<string, unknown> = {
-    uid: safeUid,
+  // Exact 10-field core payload matching AgriMart's live `isValidDeliveryPartner()` schema
+  const coreFields = {
     userId: safeUid,
     fullName,
-    email,
     phone,
     vehicleType: payload.vehicleType,
-    vehicleNumber,
-    district,
     state,
-    ...(licenseNumber ? { licenseNumber } : {}),
-    isAvailable: false,
-    availability: 'offline' as PartnerAvailability,
+    district,
     verificationStatus: 'pending' as PartnerVerificationStatus,
+    isAvailable: false,
     updatedAt: now,
   };
 
+  // Optional extended fields (require coordinated merged `isValidDeliveryPartner()` rule)
+  const extendedFields: Record<string, unknown> = {
+    email,
+    vehicleNumber,
+    ...(licenseNumber ? { licenseNumber } : {}),
+  };
+
+  const extendedFieldNames = Object.keys(extendedFields);
+  let diagOp: 'create' | 'update' | 'repair' = 'create';
+  let diagExistingExists = false;
+  let diagExistingStatus: string | null = null;
+  let diagSubmittedFields: string[] = [];
+
+  if (import.meta.env.DEV) {
+    console.info('[DeliveryPartner] Submitting application', {
+      projectId: FIREBASE_PROJECT_ID,
+      databaseId: FIRESTORE_DATABASE_ID,
+      path: `deliveryPartners/${safeUid}`,
+      emailVerifiedProp: currentUser.emailVerified,
+      emailVerifiedClaim,
+      coreFieldNames: [...Object.keys(coreFields), 'createdAt'],
+      extendedFieldNames,
+    });
+  }
+
   // Step 1: Ensure users/{uid} exists ONLY if missing (with non-privileged 'customer' role).
-  // NEVER overwrite an existing user's role (preserves customer account & order history).
+  // NEVER overwrite an existing customer account, role, or order history.
   const userRef = doc(db, 'users', safeUid);
   try {
     await runTransaction(db, async (tx) => {
@@ -183,26 +275,29 @@ export async function submitPartnerApplication(payload: {
       }
     });
   } catch (userErr) {
-    // Non-fatal: do not block deliveryPartners/{uid} submission if users/{uid}
-    // already exists under stricter AgriMart rules.
-    console.warn('Non-fatal users/{uid} existence check notice:', userErr);
+    // Non-fatal: do not block deliveryPartners/{uid} creation when users/{uid} already exists
+    if (import.meta.env.DEV) {
+      const code = (userErr as { code?: string })?.code || 'unknown';
+      console.warn('[DeliveryPartner] Non-fatal users/{uid} check skipped', {
+        projectId: FIREBASE_PROJECT_ID,
+        databaseId: FIRESTORE_DATABASE_ID,
+        operation: 'users_existence_check',
+        errorCode: code,
+      });
+    }
   }
 
-  // Step 2: Atomically create, update (if pending), or repair (if incomplete) deliveryPartners/{uid}
-  let diagOp: 'create' | 'update' | 'repair' = 'create';
-  let diagExistingExists = false;
-  let diagExistingStatus: string | undefined;
-
+  // Step 2: Phase 1 — Write ONLY the 10 core AgriMart-compatible fields to deliveryPartners/{uid}
+  const partnerRef = doc(db, 'deliveryPartners', safeUid);
   try {
     await runTransaction(db, async (tx) => {
-      const partnerRef = doc(db, 'deliveryPartners', safeUid);
       const partnerSnap = await tx.get(partnerRef);
       diagExistingExists = partnerSnap.exists();
 
       if (partnerSnap.exists()) {
         const existingData = partnerSnap.data() as Partial<DeliveryPartner> & { createdAt?: unknown };
         const rawStatus = existingData.verificationStatus;
-        diagExistingStatus = typeof rawStatus === 'string' ? rawStatus : undefined;
+        diagExistingStatus = typeof rawStatus === 'string' ? rawStatus : null;
 
         if (rawStatus === 'approved') {
           throw new Error('This account is already an approved delivery partner.');
@@ -215,44 +310,101 @@ export async function submitPartnerApplication(payload: {
           rawStatus !== 'pending' ||
           !existingData.userId ||
           existingData.userId !== safeUid ||
-          !existingData.createdAt ||
-          !existingData.email;
+          !existingData.createdAt;
 
         if (isIncomplete) {
           diagOp = 'repair';
-          tx.set(
-            partnerRef,
-            {
-              ...partnerFields,
-              createdAt: existingData.createdAt || now,
-            },
-            { merge: true },
-          );
+          const repairPayload = {
+            ...coreFields,
+            createdAt: existingData.createdAt || now,
+          };
+          diagSubmittedFields = Object.keys(repairPayload);
+          tx.set(partnerRef, repairPayload);
         } else {
           diagOp = 'update';
-          tx.update(partnerRef, {
+          const updatePayload = {
             fullName,
             phone,
             vehicleType: payload.vehicleType,
-            vehicleNumber,
-            district,
             state,
-            ...(licenseNumber ? { licenseNumber } : {}),
+            district,
+            verificationStatus: 'pending' as PartnerVerificationStatus,
             isAvailable: false,
-            availability: 'offline',
             updatedAt: now,
-          });
+          };
+          diagSubmittedFields = Object.keys(updatePayload);
+          tx.update(partnerRef, updatePayload);
         }
       } else {
         diagOp = 'create';
-        tx.set(partnerRef, {
-          ...partnerFields,
+        const createPayload = {
+          ...coreFields,
           createdAt: now,
-        });
+        };
+        diagSubmittedFields = Object.keys(createPayload);
+        tx.set(partnerRef, createPayload);
       }
     });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (
+      rawMsg.toLowerCase().includes('already an approved') ||
+      rawMsg.toLowerCase().includes('please contact the administrator')
+    ) {
+      throw err;
+    }
+    const errCode = (err as { code?: string })?.code || 'unknown';
+    // Safe diagnostics: NEVER log passwords, tokens, or secrets
+    console.error('[DeliveryPartner] Application write rejected', {
+      projectId: FIREBASE_PROJECT_ID,
+      databaseId: FIRESTORE_DATABASE_ID,
+      operation: diagOp,
+      path: `deliveryPartners/${safeUid}`,
+      submittedFieldNames: diagSubmittedFields,
+      existingDocExists: diagExistingExists,
+      existingStatus: diagExistingStatus,
+      emailVerifiedProp: currentUser.emailVerified,
+      emailVerifiedClaim,
+      errorCode: errCode,
+    });
+    handleFirestoreError(
+      err,
+      diagOp === 'create' ? OperationType.CREATE : OperationType.UPDATE,
+      `deliveryPartners/${safeUid}`,
+    );
+  }
 
-    return {
+  // Step 3: Phase 2 — Non-blocking save of optional extended fields (`email`, `vehicleNumber`, `licenseNumber`).
+  // Succeeds automatically once the coordinated merged `isValidDeliveryPartner()` rule is live;
+  // gracefully deferred if AgriMart still enforces the strict 10-field rule.
+  let extendedFieldsSynced = false;
+  const deferredFields: string[] = [];
+  if (extendedFieldNames.length > 0) {
+    try {
+      await updateDoc(partnerRef, {
+        ...extendedFields,
+        updatedAt: serverTimestamp(),
+      });
+      extendedFieldsSynced = true;
+    } catch (extErr) {
+      deferredFields.push(...extendedFieldNames);
+      if (import.meta.env.DEV) {
+        console.warn('[DeliveryPartner] Extended fields deferred (core 10-field application saved)', {
+          projectId: FIREBASE_PROJECT_ID,
+          databaseId: FIRESTORE_DATABASE_ID,
+          operation: 'update_extended',
+          path: `deliveryPartners/${safeUid}`,
+          submittedFieldNames: [...extendedFieldNames, 'updatedAt'],
+          emailVerifiedProp: currentUser.emailVerified,
+          emailVerifiedClaim,
+          errorCode: (extErr as { code?: string })?.code || 'unknown',
+        });
+      }
+    }
+  }
+
+  return {
+    partner: {
       id: safeUid,
       uid: safeUid,
       userId: safeUid,
@@ -267,31 +419,10 @@ export async function submitPartnerApplication(payload: {
       isAvailable: false,
       availability: 'offline',
       verificationStatus: 'pending',
-    };
-  } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    if (
-      rawMsg.toLowerCase().includes('already an approved') ||
-      rawMsg.toLowerCase().includes('please contact the administrator')
-    ) {
-      throw err;
-    }
-    const errCode = (err as { code?: string })?.code || 'unknown';
-    console.error('Partner application write rejected:', {
-      code: errCode,
-      operation: diagOp,
-      path: `deliveryPartners/${safeUid}`,
-      uid: safeUid,
-      existingDocExists: diagExistingExists,
-      existingStatus: diagExistingStatus ?? null,
-      payloadKeys: Object.keys({ ...partnerFields, ...(diagOp === 'create' ? { createdAt: true } : {}) }),
-    });
-    handleFirestoreError(
-      err,
-      diagOp === 'create' ? OperationType.CREATE : OperationType.UPDATE,
-      `deliveryPartners/${safeUid}`,
-    );
-  }
+    },
+    extendedFieldsSynced,
+    deferredFields,
+  };
 }
 
 /**
@@ -306,6 +437,9 @@ export async function updatePartnerVerificationStatus(
   if (!isAdminRole(actor.role)) {
     throw new Error('Only authorized administrators can update partner verification status.');
   }
+  if (!auth.currentUser?.emailVerified) {
+    throw new Error('Please sign in with your verified administrator account to update delivery partners.');
+  }
   const partnerId = partner.id || partner.userId;
   const now = serverTimestamp();
 
@@ -313,7 +447,7 @@ export async function updatePartnerVerificationStatus(
     const batch = writeBatch(db);
     batch.update(doc(db, 'deliveryPartners', partnerId), {
       verificationStatus: status,
-      ...(status !== 'approved' ? { availability: 'offline', isAvailable: false } : {}),
+      ...(status !== 'approved' ? { isAvailable: false } : {}),
       updatedAt: now,
     });
 
@@ -1076,8 +1210,8 @@ export async function updatePartnerAvailability(
   availability: PartnerAvailability,
 ): Promise<void> {
   try {
+    // Only write schema-standard `isAvailable` + `updatedAt` so updates pass AgriMart's 10-field rule.
     await updateDoc(doc(db, 'deliveryPartners', partnerId), {
-      availability,
       isAvailable: availability === 'available',
       updatedAt: serverTimestamp(),
     });

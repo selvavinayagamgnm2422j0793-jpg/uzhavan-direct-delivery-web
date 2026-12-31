@@ -9,6 +9,7 @@ import {
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
+  sendEmailVerification,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut as firebaseSignOut,
@@ -53,6 +54,9 @@ interface AuthContextValue {
   profile: UserProfile | null;
   partnerProfile: DeliveryPartner | null;
   partnerVerificationStatus: PartnerVerificationStatus | null;
+  emailVerified: boolean;
+  pendingPartnerDraft: Omit<PartnerRegistrationInput, 'password'> | null;
+  clearPendingPartnerDraft: () => void;
   authReady: boolean;
   loadingAuth: boolean;
   authError: string | null;
@@ -63,6 +67,8 @@ interface AuthContextValue {
   signInWithGoogle: () => Promise<void>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   registerDeliveryPartner: (input: PartnerRegistrationInput) => Promise<void>;
+  resendVerificationEmail: () => Promise<void>;
+  refreshEmailVerification: () => Promise<boolean>;
   refreshPartnerProfile: () => Promise<void>;
   signOut: () => Promise<void>;
   canAccessAdmin: boolean;
@@ -115,6 +121,8 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   const [loadingAuth, setLoadingAuth] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [partnerRegistrationBanner, setPartnerRegistrationBanner] = useState<string | null>(null);
+  const [emailVerified, setEmailVerified] = useState(false);
+  const [pendingPartnerDraft, setPendingPartnerDraft] = useState<Omit<PartnerRegistrationInput, 'password'> | null>(null);
   const [activeDashboard, setActiveDashboard] = useState<DashboardView>('partner');
 
   // Guard preventing onAuthStateChanged from racing to create a duplicate user doc
@@ -140,11 +148,14 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
+      setEmailVerified(Boolean(nextUser?.emailVerified));
       setAuthError(null);
       if (!nextUser) {
         setProfile(null);
         setPartnerProfile(null);
         setPartnerRegistrationBanner(null);
+        setPendingPartnerDraft(null);
+        setEmailVerified(false);
         setAuthReady(true);
         return;
       }
@@ -265,32 +276,67 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
       authedUser = cred.user;
       await updateProfile(cred.user, { displayName: input.fullName.trim().slice(0, 120) });
 
-      // Persist partner application & role profile
-      const createdPartner = await submitPartnerApplication({
-        userId: cred.user.uid,
-        email: input.email.trim(),
-        fullName: input.fullName,
-        phone: input.phone,
-        vehicleType: input.vehicleType,
-        vehicleNumber: input.vehicleNumber,
-        district: input.district,
-        state: input.state,
-        licenseNumber: input.licenseNumber,
-      });
+      // Refresh email verification state (email/password signups start unverified)
+      setEmailVerified(Boolean(cred.user.emailVerified));
 
-      setPartnerProfile(createdPartner);
+      const draftData: Omit<PartnerRegistrationInput, 'password'> = {
+        fullName: input.fullName.trim().slice(0, 120),
+        email: input.email.trim().toLowerCase(),
+        phone: input.phone.trim().slice(0, 20),
+        vehicleType: input.vehicleType,
+        vehicleNumber: input.vehicleNumber.trim().toUpperCase().slice(0, 24),
+        district: input.district.trim().slice(0, 80),
+        state: input.state.trim().slice(0, 80),
+        licenseNumber: (input.licenseNumber || '').trim().slice(0, 48),
+      };
+
+      // Always keep local role as 'customer' (never overwrite existing role or self-promote)
       setProfile({
         uid: cred.user.uid,
-        email: input.email.trim().toLowerCase(),
-        fullName: input.fullName.trim().slice(0, 120),
-        phone: input.phone.trim().slice(0, 20),
+        email: draftData.email,
+        fullName: draftData.fullName,
+        phone: draftData.phone,
         role: 'customer',
         status: 'active',
       });
-      setPartnerRegistrationBanner(
-        'Application submitted successfully. Please wait for administrator approval.',
-      );
       setActiveDashboard('partner');
+
+      if (!cred.user.emailVerified) {
+        setPendingPartnerDraft(draftData);
+        try {
+          await sendEmailVerification(cred.user);
+          setPartnerRegistrationBanner(
+            `Account created. We sent a verification email to ${draftData.email}. Click the link in your inbox, then press "I've Verified My Email" below to submit your partner application.`,
+          );
+        } catch {
+          setPartnerRegistrationBanner(
+            `Account created. Please verify ${draftData.email} using the "Send Verification Email" button below before submitting your partner application.`,
+          );
+        }
+        return;
+      }
+
+      // Already verified: refresh ID token claim and submit immediately
+      await cred.user.getIdToken(true);
+      const result = await submitPartnerApplication({
+        userId: cred.user.uid,
+        email: draftData.email,
+        fullName: draftData.fullName,
+        phone: draftData.phone,
+        vehicleType: draftData.vehicleType,
+        vehicleNumber: draftData.vehicleNumber,
+        district: draftData.district,
+        state: draftData.state,
+        licenseNumber: draftData.licenseNumber,
+      });
+
+      setPendingPartnerDraft(null);
+      setPartnerProfile(result.partner);
+      setPartnerRegistrationBanner(
+        result.extendedFieldsSynced
+          ? 'Application submitted successfully. Please wait for administrator approval.'
+          : 'Application submitted to AgriMart Delivery Partner Approvals (pending admin review). Extended fields (email, vehicle number, license number) require publishing the updated Firestore rule.',
+      );
     } catch (err) {
       if (authedUser) {
         // Partial registration recovery: Firebase Auth succeeded, Firestore profile failed.
@@ -303,6 +349,16 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
           phone: input.phone.trim().slice(0, 20),
           role: 'customer',
           status: 'active',
+        });
+        setPendingPartnerDraft({
+          fullName: input.fullName.trim().slice(0, 120),
+          email: (authedUser.email || input.email).trim().toLowerCase(),
+          phone: input.phone.trim().slice(0, 20),
+          vehicleType: input.vehicleType,
+          vehicleNumber: input.vehicleNumber.trim().toUpperCase().slice(0, 24),
+          district: input.district.trim().slice(0, 80),
+          state: input.state.trim().slice(0, 80),
+          licenseNumber: (input.licenseNumber || '').trim().slice(0, 48),
         });
         setPartnerProfile(null);
         setActiveDashboard('partner');
@@ -321,6 +377,20 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const resendVerificationEmail = async () => {
+    if (!auth.currentUser) throw new Error('Please sign in first.');
+    await sendEmailVerification(auth.currentUser);
+  };
+
+  const refreshEmailVerification = async (): Promise<boolean> => {
+    if (!auth.currentUser) return false;
+    await auth.currentUser.reload();
+    await auth.currentUser.getIdToken(true);
+    const verified = Boolean(auth.currentUser.emailVerified);
+    setEmailVerified(verified);
+    return verified;
+  };
+
   const refreshPartnerProfile = async () => {
     if (user?.uid) await loadPartnerProfile(user.uid);
   };
@@ -332,6 +402,8 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
       setProfile(null);
       setPartnerProfile(null);
       setPartnerRegistrationBanner(null);
+      setPendingPartnerDraft(null);
+      setEmailVerified(false);
     } finally {
       setLoadingAuth(false);
     }
@@ -352,6 +424,9 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
         profile,
         partnerProfile,
         partnerVerificationStatus,
+        emailVerified,
+        pendingPartnerDraft,
+        clearPendingPartnerDraft: () => setPendingPartnerDraft(null),
         authReady,
         loadingAuth,
         authError,
@@ -362,6 +437,8 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
         signInWithGoogle,
         signInWithEmail,
         registerDeliveryPartner,
+        resendVerificationEmail,
+        refreshEmailVerification,
         refreshPartnerProfile,
         signOut,
         canAccessAdmin,
