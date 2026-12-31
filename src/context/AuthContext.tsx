@@ -34,7 +34,7 @@ import type {
   VehicleType,
 } from '../types/delivery';
 
-export type DashboardView = 'admin' | 'manager' | 'partner' | 'tracking';
+export type DashboardView = 'admin' | 'manager' | 'partner';
 
 export interface PartnerRegistrationInput {
   fullName: string;
@@ -76,7 +76,7 @@ function defaultDashboardForRole(role: UserRole): DashboardView {
   if (isAdminRole(role)) return 'admin';
   if (role === 'delivery_manager') return 'manager';
   if (isPartnerRole(role)) return 'partner';
-  return 'tracking';
+  return 'partner';
 }
 
 function mapFirebaseAuthError(err: unknown): string | null {
@@ -115,10 +115,10 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   const [loadingAuth, setLoadingAuth] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [partnerRegistrationBanner, setPartnerRegistrationBanner] = useState<string | null>(null);
-  const [activeDashboard, setActiveDashboard] = useState<DashboardView>('tracking');
+  const [activeDashboard, setActiveDashboard] = useState<DashboardView>('partner');
 
-  // Guard preventing onAuthStateChanged from racing to create a 'customer' user doc
-  // while registerDeliveryPartner is creating the 'delivery' user doc + partner application.
+  // Guard preventing onAuthStateChanged from racing to create a duplicate user doc
+  // while registerDeliveryPartner is submitting the initial partner application.
   const registeringPartnerRef = useRef(false);
 
   const loadPartnerProfile = async (uid: string): Promise<DeliveryPartner | null> => {
@@ -174,8 +174,9 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
           setActiveDashboard(loadedPartner ? 'partner' : defaultDashboardForRole(data.role));
         } else {
           // Only verified bootstrapped admin email receives admin role;
-          // everyone else defaults to customer (or partner view if they already have a partner doc).
-          const initialRole: UserRole = isBootstrapAdmin ? 'admin' : loadedPartner ? 'delivery' : 'customer';
+          // everyone else defaults to customer (delivery partner access is governed
+          // strictly by deliveryPartners/{uid}.verificationStatus === 'approved').
+          const initialRole: UserRole = isBootstrapAdmin ? 'admin' : 'customer';
           const newProfile = {
             uid: nextUser.uid,
             email: nextUser.email || '',
@@ -283,7 +284,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
         email: input.email.trim().toLowerCase(),
         fullName: input.fullName.trim().slice(0, 120),
         phone: input.phone.trim().slice(0, 20),
-        role: 'delivery',
+        role: 'customer',
         status: 'active',
       });
       setPartnerRegistrationBanner(
@@ -300,7 +301,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
           email: (authedUser.email || input.email).trim().toLowerCase(),
           fullName: input.fullName.trim().slice(0, 120),
           phone: input.phone.trim().slice(0, 20),
-          role: 'delivery',
+          role: 'customer',
           status: 'active',
         });
         setPartnerProfile(null);

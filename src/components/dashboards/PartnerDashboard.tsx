@@ -77,13 +77,13 @@ export function PartnerDashboard({
   const [avatarError, setAvatarError] = useState(false);
 
   const [applyForm, setApplyForm] = useState({
-    fullName: getUserDisplayName(actor),
-    phone: actor.phone || '',
-    vehicleType: 'bike' as VehicleType,
-    vehicleNumber: '',
-    district: '',
-    state: 'Tamil Nadu',
-    licenseNumber: '',
+    fullName: partnerProfile?.fullName || getUserDisplayName(actor),
+    phone: partnerProfile?.phone || actor.phone || '',
+    vehicleType: (partnerProfile?.vehicleType || 'bike') as VehicleType,
+    vehicleNumber: partnerProfile?.vehicleNumber || '',
+    district: partnerProfile?.district || '',
+    state: partnerProfile?.state || 'Tamil Nadu',
+    licenseNumber: partnerProfile?.licenseNumber || '',
   });
 
   const isApproved = partnerProfile?.verificationStatus === 'approved';
@@ -117,13 +117,19 @@ export function PartnerDashboard({
     }
   };
 
-  if (!isAdminPreview && !partnerProfile) {
+  const validStatuses = ['pending', 'approved', 'rejected', 'suspended'];
+  const isIncompletePartnerDoc =
+    Boolean(partnerProfile) && !validStatuses.includes(String(partnerProfile?.verificationStatus || ''));
+
+  if (!isAdminPreview && (!partnerProfile || isIncompletePartnerDoc)) {
     return (
       <div className="max-w-lg mx-auto space-y-5">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-[#111816]">Delivery Partner Application</h1>
           <p className="mt-1 text-sm text-[#52605B]">
-            Submit your vehicle details to join the AgriMart delivery network. Administrator approval is required before accepting shipments.
+            {isIncompletePartnerDoc
+              ? 'Your previous partner application is incomplete. Complete the required fields below and resubmit — your existing customer account and order history remain preserved.'
+              : 'Submit your vehicle details to join the AgriMart delivery network. Your existing customer account and order history remain preserved, and admin approval is required before accepting shipments.'}
           </p>
         </div>
         {feedback && (

@@ -114,11 +114,11 @@ async function findShipmentIdForSellerOrder(sellerOrderId: string): Promise<stri
 }
 
 /**
- * Self-registration for a Delivery Partner on the Delivery Website.
+ * Self-registration / application for a Delivery Partner on the Delivery Website.
  * Document ID is strictly `auth.uid` (matching `uid` and `userId`).
  * Always sets `verificationStatus: 'pending'` — partners cannot self-approve.
- * Writes `users/{uid}` and `deliveryPartners/{uid}` safely without rolling back
- * partner profile creation if an existing user's role is locked by AgriMart rules.
+ * Preserves existing `users/{uid}.role` (e.g. `'customer'`) so customer account
+ * and AgriMart order history are never overwritten.
  */
 export async function submitPartnerApplication(payload: {
   userId: string;
@@ -140,7 +140,7 @@ export async function submitPartnerApplication(payload: {
   const state = (payload.state || 'Tamil Nadu').trim().slice(0, 80);
   const licenseNumber = (payload.licenseNumber || '').trim().slice(0, 48);
 
-  if (!safeUid || fullName.length < 2 || !email.includes('@') || phone.length < 7 || vehicleNumber.length < 4 || district.length < 2) {
+  if (!safeUid || fullName.length < 2 || !email.includes('@') || phone.length < 7 || vehicleNumber.length < 4 || district.length < 2 || state.length < 2) {
     throw new Error('Please fill in all required partner details accurately.');
   }
 
@@ -163,8 +163,8 @@ export async function submitPartnerApplication(payload: {
     updatedAt: now,
   };
 
-  // Step 1: Ensure users/{uid} exists with non-privileged 'delivery' role
-  // (never downgrade/escalate admin or farmer accounts).
+  // Step 1: Ensure users/{uid} exists ONLY if missing (with non-privileged 'customer' role).
+  // NEVER overwrite an existing user's role (preserves customer account & order history).
   const userRef = doc(db, 'users', safeUid);
   try {
     await runTransaction(db, async (tx) => {
@@ -175,57 +175,76 @@ export async function submitPartnerApplication(payload: {
           email,
           fullName,
           phone,
-          role: 'delivery',
+          role: 'customer',
           status: 'active',
           createdAt: now,
           updatedAt: now,
         });
-      } else {
-        const currentRole = String(userSnap.data()?.role || '');
-        if (currentRole === 'customer' || !currentRole) {
-          tx.update(userRef, {
-            fullName,
-            phone,
-            role: 'delivery',
-            updatedAt: now,
-          });
-        }
       }
     });
   } catch (userErr) {
-    // Do not abort partner application if an existing AgriMart user doc
-    // restricts role updates — proceed to submit deliveryPartners/{uid}
-    // so the admin still sees and approves the pending application.
-    console.warn('Non-fatal users/{uid} sync notice during partner registration:', userErr);
+    // Non-fatal: do not block deliveryPartners/{uid} submission if users/{uid}
+    // already exists under stricter AgriMart rules.
+    console.warn('Non-fatal users/{uid} existence check notice:', userErr);
   }
 
-  // Step 2: Atomically create (or retry updating non-approved) deliveryPartners/{uid}
+  // Step 2: Atomically create, update (if pending), or repair (if incomplete) deliveryPartners/{uid}
+  let diagOp: 'create' | 'update' | 'repair' = 'create';
+  let diagExistingExists = false;
+  let diagExistingStatus: string | undefined;
+
   try {
     await runTransaction(db, async (tx) => {
       const partnerRef = doc(db, 'deliveryPartners', safeUid);
       const partnerSnap = await tx.get(partnerRef);
+      diagExistingExists = partnerSnap.exists();
 
       if (partnerSnap.exists()) {
-        const existingStatus = (partnerSnap.data() as DeliveryPartner).verificationStatus;
-        if (existingStatus === 'approved') {
+        const existingData = partnerSnap.data() as Partial<DeliveryPartner> & { createdAt?: unknown };
+        const rawStatus = existingData.verificationStatus;
+        diagExistingStatus = typeof rawStatus === 'string' ? rawStatus : undefined;
+
+        if (rawStatus === 'approved') {
           throw new Error('This account is already an approved delivery partner.');
         }
-        if (existingStatus === 'rejected' || existingStatus === 'suspended') {
-          throw new Error(`Your partner application is currently ${existingStatus}. Please contact the administrator.`);
+        if (rawStatus === 'rejected' || rawStatus === 'suspended') {
+          throw new Error(`Your partner application is currently ${rawStatus}. Please contact the administrator.`);
         }
-        tx.update(partnerRef, {
-          fullName,
-          phone,
-          vehicleType: payload.vehicleType,
-          vehicleNumber,
-          district,
-          state,
-          ...(licenseNumber ? { licenseNumber } : {}),
-          isAvailable: false,
-          availability: 'offline',
-          updatedAt: now,
-        });
+
+        const isIncomplete =
+          rawStatus !== 'pending' ||
+          !existingData.userId ||
+          existingData.userId !== safeUid ||
+          !existingData.createdAt ||
+          !existingData.email;
+
+        if (isIncomplete) {
+          diagOp = 'repair';
+          tx.set(
+            partnerRef,
+            {
+              ...partnerFields,
+              createdAt: existingData.createdAt || now,
+            },
+            { merge: true },
+          );
+        } else {
+          diagOp = 'update';
+          tx.update(partnerRef, {
+            fullName,
+            phone,
+            vehicleType: payload.vehicleType,
+            vehicleNumber,
+            district,
+            state,
+            ...(licenseNumber ? { licenseNumber } : {}),
+            isAvailable: false,
+            availability: 'offline',
+            updatedAt: now,
+          });
+        }
       } else {
+        diagOp = 'create';
         tx.set(partnerRef, {
           ...partnerFields,
           createdAt: now,
@@ -257,7 +276,21 @@ export async function submitPartnerApplication(payload: {
     ) {
       throw err;
     }
-    handleFirestoreError(err, OperationType.WRITE, `deliveryPartners/${safeUid}`);
+    const errCode = (err as { code?: string })?.code || 'unknown';
+    console.error('Partner application write rejected:', {
+      code: errCode,
+      operation: diagOp,
+      path: `deliveryPartners/${safeUid}`,
+      uid: safeUid,
+      existingDocExists: diagExistingExists,
+      existingStatus: diagExistingStatus ?? null,
+      payloadKeys: Object.keys({ ...partnerFields, ...(diagOp === 'create' ? { createdAt: true } : {}) }),
+    });
+    handleFirestoreError(
+      err,
+      diagOp === 'create' ? OperationType.CREATE : OperationType.UPDATE,
+      `deliveryPartners/${safeUid}`,
+    );
   }
 }
 

@@ -1,20 +1,9 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowRight, MapPin, ShieldCheck, Truck, UserPlus } from 'lucide-react';
+import { ArrowRight, ShieldCheck, Truck, UserPlus } from 'lucide-react';
 import { Button, Input, Select } from './ui/Button';
-import { getStatusLabel } from '../lib/utils';
 import { AGRIMART_URL } from '../lib/firebase';
 import type { PartnerRegistrationInput } from '../context/AuthContext';
 import type { VehicleType } from '../types/delivery';
-
-interface TrackingLookupResult {
-  orderId: string;
-  orderNumber: string;
-  status: string;
-  etaMinutes: number;
-  zoneName: string;
-  partnerName: string | null;
-  partnerVehicle: string | null;
-}
 
 type AuthPanelMode = 'signin' | 'partner_register';
 
@@ -48,11 +37,6 @@ export function LandingSignIn({
     state: 'Tamil Nadu',
     licenseNumber: '',
   });
-
-  const [lookupId, setLookupId] = useState('');
-  const [tracking, setTracking] = useState<TrackingLookupResult | null>(null);
-  const [lookupError, setLookupError] = useState<string | null>(null);
-  const [lookingUp, setLookingUp] = useState(false);
 
   const handleEmailSignIn = async (e: FormEvent) => {
     e.preventDefault();
@@ -90,28 +74,6 @@ export function LandingSignIn({
     }
   };
 
-  const handleLookup = async (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = lookupId.trim();
-    if (!trimmed) return;
-    setLookingUp(true);
-    setLookupError(null);
-    setTracking(null);
-    try {
-      const res = await fetch(`/api/tracking/${encodeURIComponent(trimmed)}`);
-      if (!res.ok) {
-        setLookupError('Order not yet dispatched or ID not found. Sign in to view live order status.');
-        return;
-      }
-      const data = (await res.json()) as { tracking: TrackingLookupResult };
-      setTracking(data.tracking);
-    } catch {
-      setLookupError('Unable to reach the tracking service right now.');
-    } finally {
-      setLookingUp(false);
-    }
-  };
-
   const displayedError = localError || error;
 
   return (
@@ -124,9 +86,6 @@ export function LandingSignIn({
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#52605B]">
             <a href="#operations" className="hover:text-[#111816] transition-colors whitespace-nowrap shrink-0">
               Operations
-            </a>
-            <a href="#tracking" className="hover:text-[#111816] transition-colors whitespace-nowrap shrink-0">
-              Track Order
             </a>
             <a
               href={AGRIMART_URL}
@@ -371,49 +330,6 @@ export function LandingSignIn({
                 Accept available shipments without race conditions, confirm farmer pickup, update out-for-delivery
                 status, and verify 6-digit OTPs on handover.
               </p>
-            </div>
-          </div>
-        </section>
-
-        <section id="tracking" className="border-t border-[#E0E5E2] bg-[#F6F7F6]">
-          <div className="mx-auto max-w-[1280px] px-6 py-12 flex flex-col md:flex-row md:items-start md:justify-between gap-8">
-            <div className="max-w-md">
-              <div className="flex items-center gap-2 text-xs font-medium text-[#1B5E3F]">
-                <MapPin className="h-3.5 w-3.5" />
-                <span>Customer Tracking</span>
-              </div>
-              <h2 className="mt-2 text-xl font-semibold text-[#111816]">Track an active delivery</h2>
-              <p className="mt-2 text-sm text-[#52605B]">
-                Enter an AgriMart order ID or order number to check the latest synced delivery status.
-              </p>
-            </div>
-
-            <div className="w-full max-w-md">
-              <form onSubmit={handleLookup} className="flex items-center gap-2">
-                <Input
-                  value={lookupId}
-                  onChange={(e) => setLookupId(e.target.value)}
-                  placeholder="Enter order ID or order number"
-                />
-                <Button type="submit" variant="secondary" disabled={lookingUp}>
-                  {lookingUp ? 'Checking…' : 'Track'}
-                </Button>
-              </form>
-              {lookupError && <p className="mt-3 text-xs text-[#52605B]">{lookupError}</p>}
-              {tracking && (
-                <div className="mt-4 rounded-xl border border-[#E0E5E2] bg-white p-4 text-sm">
-                  <div className="flex items-baseline justify-between">
-                    <span className="font-mono font-semibold text-[#111816]">{tracking.orderNumber}</span>
-                    <span className="text-xs font-medium text-[#1B5E3F]">
-                      {getStatusLabel(tracking.status)}
-                    </span>
-                  </div>
-                  <p className="mt-2 text-xs text-[#52605B]">{tracking.zoneName}</p>
-                  {tracking.partnerName && (
-                    <p className="mt-1 text-xs text-[#52605B]">Partner: {tracking.partnerName}</p>
-                  )}
-                </div>
-              )}
             </div>
           </div>
         </section>

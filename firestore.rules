@@ -92,9 +92,10 @@ service cloud.firestore {
     }
 
     // ---- users ----
-    // Self-registration may only assign non-privileged roles ('customer' or 'delivery').
-    // Email verification is intentionally NOT required on initial signup so email/password
-    // applicants can register cleanly, while admin access ALWAYS requires verified email.
+    // Self-registration may only assign 'customer' (preserve AgriMart's existing rules
+    // for farmer creation when merging). Customer accounts keep their 'customer' role
+    // even when applying as or being approved as a delivery partner — delivery partner
+    // access is governed strictly by `deliveryPartners/{uid}.verificationStatus == 'approved'`.
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isManagerOrAdmin());
       allow list: if isAdmin();
@@ -104,7 +105,7 @@ service cloud.firestore {
         && request.resource.data.uid == userId
         && (
           (isBootstrappedAdmin() && request.resource.data.role in ['admin', 'super_admin'])
-          || request.resource.data.role in ['customer', 'delivery']
+          || request.resource.data.role == 'customer'
         )
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time;
@@ -114,12 +115,9 @@ service cloud.firestore {
           && isValidId(userId)
           && request.auth.uid == userId
           && request.resource.data.uid == resource.data.uid
-          && (
-            request.resource.data.role == resource.data.role
-            || (resource.data.role == 'customer' && request.resource.data.role == 'delivery')
-          )
+          && request.resource.data.role == resource.data.role
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'fullName', 'displayName', 'phone', 'role', 'updatedAt'
+            'fullName', 'displayName', 'phone', 'updatedAt'
           ])
         );
       allow delete: if isAdmin();
@@ -131,7 +129,8 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(partnerId) && (request.auth.uid == partnerId || isManagerOrAdmin());
       allow list: if isManagerOrAdmin();
 
-      // Authenticated applicants may create ONLY their own pending application (no self-approval).
+      // Any authenticated user (including existing 'customer' accounts — no delivery role
+      // or approved status required) may create ONLY their own pending application.
       allow create: if isSignedIn()
         && isValidId(partnerId)
         && request.auth.uid == partnerId
@@ -143,29 +142,58 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time;
 
       // Only verified administrators may approve, reject, or suspend applications.
-      // Applicants may update availability (if approved) or retry pending application fields (never verificationStatus).
+      // Owners may:
+      //   1. Toggle availability on an approved profile;
+      //   2. Edit details on a still-pending application (never verificationStatus);
+      //   3. Repair an incomplete legacy/partial doc missing verificationStatus/userId/createdAt/email
+      //      (forced back to 'pending' and offline — never self-approved or reset from rejected/suspended).
       allow update: if isAdmin()
         || (
           isSignedIn()
           && isValidId(partnerId)
           && request.auth.uid == partnerId
-          && request.resource.data.userId == resource.data.userId
-          && (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid)
-          && request.resource.data.createdAt == resource.data.createdAt
           && request.resource.data.updatedAt == request.time
-          && request.resource.data.verificationStatus == resource.data.verificationStatus
           && (
             (
-              resource.data.verificationStatus == 'approved'
-              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['availability', 'isAvailable', 'updatedAt'])
+              resource.data.get('verificationStatus', '') == 'approved'
+              && request.resource.data.userId == resource.data.userId
+              && (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid)
+              && request.resource.data.createdAt == resource.data.createdAt
+              && request.resource.data.verificationStatus == 'approved'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'availability', 'isAvailable', 'updatedAt'
+              ])
             )
             || (
-              resource.data.verificationStatus != 'approved'
+              resource.data.get('verificationStatus', '') == 'pending'
+              && request.resource.data.userId == resource.data.userId
+              && (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid)
+              && request.resource.data.createdAt == resource.data.createdAt
+              && request.resource.data.verificationStatus == 'pending'
               && isValidPartnerFields(request.resource.data, partnerId)
               && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                 'fullName', 'phone', 'vehicleType', 'vehicleNumber', 'district', 'state',
                 'licenseNumber', 'isAvailable', 'availability', 'updatedAt'
               ])
+            )
+            || (
+              (
+                !(resource.data.get('verificationStatus', '') in ['pending', 'approved', 'rejected', 'suspended'])
+                || (
+                  resource.data.get('verificationStatus', '') == 'pending'
+                  && (
+                    !('userId' in resource.data)
+                    || !('createdAt' in resource.data)
+                    || !('email' in resource.data)
+                  )
+                )
+              )
+              && request.resource.data.verificationStatus == 'pending'
+              && (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false)
+              && (!('availability' in request.resource.data) || request.resource.data.availability == 'offline')
+              && isValidPartnerFields(request.resource.data, partnerId)
+              && (!('userId' in resource.data) || resource.data.userId == '' || request.resource.data.userId == resource.data.userId)
+              && (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt)
             )
           )
         );
@@ -232,11 +260,15 @@ service cloud.firestore {
       allow get, list: if isSignedIn() && (
         isManagerOrAdmin()
         || resource.data.customerId == request.auth.uid
-        || (isApprovedPartner() && resource.data.assignedPartnerId == request.auth.uid)
+        || (isApprovedPartner() && resource.data.get('assignedPartnerId', null) == request.auth.uid)
       );
       allow update: if isManagerOrAdmin()
         || (
           isApprovedPartner()
+          && (
+            resource.data.get('assignedPartnerId', null) == request.auth.uid
+            || resource.data.get('assignedPartnerId', null) in [null, '']
+          )
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'deliveryStatus', 'orderStatus', 'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'updatedAt'
           ])
@@ -249,11 +281,15 @@ service cloud.firestore {
         isManagerOrAdmin()
         || resource.data.customerId == request.auth.uid
         || resource.data.sellerId == request.auth.uid
-        || (isApprovedPartner() && resource.data.deliveryPartnerId == request.auth.uid)
+        || (isApprovedPartner() && resource.data.get('deliveryPartnerId', null) == request.auth.uid)
       );
       allow update: if isManagerOrAdmin()
         || (
           isApprovedPartner()
+          && (
+            resource.data.get('deliveryPartnerId', null) == request.auth.uid
+            || resource.data.get('deliveryPartnerId', null) in [null, '']
+          )
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'deliveryPartnerId', 'deliveryPartnerName', 'deliveryPartnerPhone', 'status', 'updatedAt'
           ])

@@ -7,7 +7,6 @@ import {
   where,
 } from 'firebase/firestore';
 import {
-  Compass,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -23,7 +22,6 @@ import { LandingSignIn } from './components/LandingSignIn';
 import { AdminDashboard } from './components/dashboards/AdminDashboard';
 import { ManagerDashboard } from './components/dashboards/ManagerDashboard';
 import { PartnerDashboard } from './components/dashboards/PartnerDashboard';
-import { CustomerTrackingView } from './components/CustomerTrackingView';
 import type {
   AppNotification,
   AuditLog,
@@ -142,39 +140,30 @@ function WorkspaceShell() {
         ),
       );
     } else {
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'deliveryRequests'), where('customerId', '==', uid), limit(50)),
-          (snap) =>
-            setRequests(
-              snap.docs
-                .map((d) => ({ id: d.id, ...(d.data() as Omit<DeliveryRequest, 'id'>) }))
-                .sort((a, b) => (b.updatedAt?.seconds || 0) - (a.updatedAt?.seconds || 0)),
-            ),
-          warn('deliveryRequests'),
-        ),
-      );
+      setRequests([]);
     }
 
-    // Tracking events
-    const trackingQuery = isManagerRole(role)
-      ? query(collection(db, 'trackingEvents'), limit(100))
-      : partnerApproved
-        ? query(collection(db, 'trackingEvents'), where('assignedPartnerId', '==', uid), limit(50))
-        : query(collection(db, 'trackingEvents'), where('customerId', '==', uid), limit(50));
+    // Tracking events (operations only — customer tracking stays in AgriMart)
+    if (isManagerRole(role) || partnerApproved) {
+      const trackingQuery = isManagerRole(role)
+        ? query(collection(db, 'trackingEvents'), limit(100))
+        : query(collection(db, 'trackingEvents'), where('assignedPartnerId', '==', uid), limit(50));
 
-    unsubs.push(
-      onSnapshot(
-        trackingQuery,
-        (snap) =>
-          setTrackingEvents(
-            snap.docs
-              .map((d) => ({ id: d.id, ...(d.data() as Omit<TrackingEvent, 'id'>) }))
-              .sort((a, b) => (b.timestamp?.seconds || 0) - (a.timestamp?.seconds || 0)),
-          ),
-        warn('trackingEvents'),
-      ),
-    );
+      unsubs.push(
+        onSnapshot(
+          trackingQuery,
+          (snap) =>
+            setTrackingEvents(
+              snap.docs
+                .map((d) => ({ id: d.id, ...(d.data() as Omit<TrackingEvent, 'id'>) }))
+                .sort((a, b) => (b.timestamp?.seconds || 0) - (a.timestamp?.seconds || 0)),
+            ),
+          warn('trackingEvents'),
+        ),
+      );
+    } else {
+      setTrackingEvents([]);
+    }
 
     // Notifications scoped to signed-in user
     unsubs.push(
@@ -286,7 +275,6 @@ function WorkspaceShell() {
     { id: 'admin', label: 'Admin Command', icon: ShieldCheck, show: canAccessAdmin },
     { id: 'manager', label: 'Manager Dispatch', icon: LayoutDashboard, show: canAccessManager },
     { id: 'partner', label: partnerProfile || canAccessAdmin ? 'Partner Field' : 'Apply as Partner', icon: Truck, show: canAccessPartner },
-    { id: 'tracking', label: 'Customer Tracking', icon: Compass, show: true },
   ];
 
   const activeTitle = navItems.find((item) => item.id === activeDashboard)?.label || 'Operations';
@@ -445,14 +433,6 @@ function WorkspaceShell() {
               initialBanner={partnerRegistrationBanner}
               initialError={authError}
               onPartnerProfileUpdated={refreshPartnerProfile}
-            />
-          )}
-          {activeDashboard === 'tracking' && (
-            <CustomerTrackingView
-              requests={requests}
-              trackingEvents={trackingEvents}
-              zones={zones}
-              locations={locations}
             />
           )}
         </main>
