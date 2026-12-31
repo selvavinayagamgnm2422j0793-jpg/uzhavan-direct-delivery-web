@@ -67,7 +67,7 @@ export const DELIVERY_STATUS_LABELS: Record<DeliveryStatus, string> = {
   pending: 'Awaiting Partner',
   partner_assigned: 'Partner Assigned',
   accepted: 'Accepted',
-  pickup_confirmed: 'Picked Up',
+  pickup_confirmed: 'Pickup Confirmed',
   picked_up: 'Picked Up',
   out_for_delivery: 'Out for Delivery',
   delivered: 'Delivered',

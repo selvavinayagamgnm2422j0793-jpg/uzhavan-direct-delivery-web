@@ -46,16 +46,56 @@ service cloud.firestore {
       return isAdmin() || (isVerified() && userRole() == 'delivery_manager');
     }
 
-    function isApprovedPartner() {
+    function isActiveUser() {
+      return isSignedIn() && (
+        !hasUserDoc()
+        || (
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('active', true) != false
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isActive', true) != false
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('blocked', false) != true
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isBlocked', false) != true
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('suspended', false) != true
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('disabled', false) != true
+          && !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('status', 'active') in ['blocked', 'suspended', 'disabled', 'inactive'])
+        )
+      );
+    }
+
+    function isApprovedDeliveryPartner() {
       return isVerified()
+        && isActiveUser()
         && exists(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid))
         && get(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid)).data.verificationStatus == 'approved';
     }
 
+    // Backwards-compatible alias
+    function isApprovedPartner() {
+      return isApprovedDeliveryPartner();
+    }
+
+    // Strict sequential status transition chain (no skipping intermediate statuses):
+    //   pending -> accepted -> pickup_confirmed -> picked_up -> out_for_delivery -> delivered
     function isValidPartnerTransition(fromStatus, toStatus) {
-      return (fromStatus == 'accepted' && toStatus in ['pickup_confirmed', 'picked_up'])
-        || (fromStatus in ['pickup_confirmed', 'picked_up'] && toStatus in ['picked_up', 'out_for_delivery', 'delivered'])
+      return (fromStatus == 'pending' && toStatus == 'accepted')
+        || (fromStatus == 'accepted' && toStatus == 'pickup_confirmed')
+        || (fromStatus == 'pickup_confirmed' && toStatus == 'picked_up')
+        || (fromStatus == 'picked_up' && toStatus == 'out_for_delivery')
         || (fromStatus == 'out_for_delivery' && toStatus == 'delivered');
+    }
+
+    function isValidDeliveryRequest(data) {
+      return data.orderId is string && data.orderId.size() >= 1 && data.orderId.size() <= 128
+        && data.sellerOrderId is string && data.sellerOrderId.size() >= 1 && data.sellerOrderId.size() <= 128
+        && data.customerId is string && data.customerId.size() >= 1 && data.customerId.size() <= 128
+        && data.sellerId is string && data.sellerId.size() >= 1 && data.sellerId.size() <= 128
+        && data.status in ['pending', 'partner_assigned', 'accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled']
+        && (!('assignedPartnerId' in data) || data.assignedPartnerId == null || (data.assignedPartnerId is string && data.assignedPartnerId.size() <= 128))
+        && (!('liveLocation' in data) || data.liveLocation == null || (
+          data.liveLocation is map
+          && data.liveLocation.lat is number
+          && data.liveLocation.lng is number
+        ))
+        && data.updatedAt is timestamp;
     }
 
     function isOptString(data, field, maxLen) {
@@ -249,18 +289,18 @@ service cloud.firestore {
             'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'status', 'updatedAt'
           ])
         )
-        // 3. Assigned approved partner performing valid forward status transitions or OTP fields
+        // 3. Assigned approved partner performing strict sequential forward status transition
+        //    Permitted fields ONLY: status, liveLocation (optional), updatedAt
         || (
-          isApprovedPartner()
+          isActiveUser()
+          && isApprovedDeliveryPartner()
           && resource.data.get('assignedPartnerId', null) == request.auth.uid
           && request.resource.data.assignedPartnerId == request.auth.uid
+          && isValidPartnerTransition(resource.data.status, request.resource.data.status)
+          && isValidDeliveryRequest(request.resource.data)
           && request.resource.data.updatedAt == request.time
-          && (
-            isValidPartnerTransition(resource.data.status, request.resource.data.status)
-            || request.resource.data.status == resource.data.status
-          )
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'otpHash', 'otpSalt', 'otpVerified', 'failureReason', 'updatedAt'
+            'status', 'liveLocation', 'updatedAt'
           ])
         )
         // 4. Assigned approved partner declining a 'partner_assigned' request back to 'pending'
@@ -297,12 +337,18 @@ service cloud.firestore {
         );
       allow update: if isManagerOrAdmin()
         || (
-          isApprovedPartner()
+          isActiveUser()
+          && isApprovedDeliveryPartner()
           && resource.data.partnerId == request.auth.uid
           && request.resource.data.partnerId == resource.data.partnerId
           && request.resource.data.acceptedAt == resource.data.acceptedAt
+          && request.resource.data.status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
+          && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['completedAt'])
+            || (request.resource.data.status == 'delivered' && request.resource.data.completedAt == request.time)
+          )
           && request.resource.data.updatedAt == request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'completedAt', 'updatedAt'])
         );
       allow delete: if isAdmin();
     }
@@ -386,9 +432,20 @@ service cloud.firestore {
       );
       allow create: if isManagerOrAdmin()
         || (
-          isApprovedPartner()
+          isActiveUser()
+          && isApprovedDeliveryPartner()
+          && request.resource.data.keys().hasAll([
+            'orderId', 'sellerOrderId', 'requestId', 'customerId', 'sellerId',
+            'assignedPartnerId', 'status', 'note', 'updatedBy', 'location', 'timestamp'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'orderId', 'sellerOrderId', 'requestId', 'customerId', 'sellerId',
+            'assignedPartnerId', 'status', 'note', 'updatedBy', 'location', 'timestamp'
+          ])
           && request.resource.data.updatedBy == request.auth.uid
           && request.resource.data.timestamp == request.time
+          && request.resource.data.status in ['pending', 'accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
+          && request.resource.data.note is string && request.resource.data.note.size() <= 260
           && request.resource.data.get('assignedPartnerId', null) in [request.auth.uid, null]
         );
       allow update, delete: if false;

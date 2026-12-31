@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -76,6 +76,16 @@ export function PartnerDashboard({
         : null,
   );
   const [avatarError, setAvatarError] = useState(false);
+
+  useEffect(() => {
+    if (initialBanner) {
+      setFeedback({ kind: 'ok', text: initialBanner });
+    } else if (initialError) {
+      setFeedback({ kind: 'error', text: initialError });
+    } else {
+      setFeedback((prev) => (prev?.kind === 'error' ? null : prev));
+    }
+  }, [initialBanner, initialError]);
 
   const {
     emailVerified,
@@ -393,7 +403,6 @@ export function PartnerDashboard({
         selectedRequest,
         'delivered',
         'Delivery completed with verified 6-digit customer OTP.',
-        { otpVerified: true },
       );
       setOtpInput('');
       setGeneratedOtpPreview(null);
@@ -569,6 +578,7 @@ export function PartnerDashboard({
                     onClick={() => {
                       setSelectedRequestId(req.id);
                       setGeneratedOtpPreview(null);
+                      setFeedback((prev) => (prev?.kind === 'error' ? null : prev));
                     }}
                     className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
                       selectedRequest?.id === req.id ? 'bg-[#EAF3EE]/60' : 'hover:bg-[#F8FAF9]'
@@ -626,6 +636,40 @@ export function PartnerDashboard({
                   </p>
                 </div>
 
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium text-[#7A8782]">
+                  {(
+                    [
+                      ['accepted', 'Accepted'],
+                      ['pickup_confirmed', 'Pickup Confirmed'],
+                      ['picked_up', 'Picked Up'],
+                      ['out_for_delivery', 'Out for Delivery'],
+                      ['delivered', 'Delivered'],
+                    ] as const
+                  ).map(([stepKey, label], idx) => {
+                    const order = ['pending', 'accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered'];
+                    const curIdx = order.indexOf(selectedRequest.status);
+                    const stepIdx = order.indexOf(stepKey);
+                    const isCurrent = curIdx === stepIdx;
+                    const isDone = curIdx > stepIdx;
+                    return (
+                      <span key={stepKey} className="inline-flex items-center gap-1.5">
+                        {idx > 0 && <span className="text-[#C8D0CC]">→</span>}
+                        <span
+                          className={
+                            isCurrent
+                              ? 'text-[#1B5E3F] font-semibold'
+                              : isDone
+                                ? 'text-[#3F6E58]'
+                                : 'text-[#9AA6A1]'
+                          }
+                        >
+                          {label}
+                        </span>
+                      </span>
+                    );
+                  })}
+                </div>
+
                 <div className="flex flex-wrap gap-2 pt-1">
                   {selectedRequest.status === 'partner_assigned' && partnerProfile && (
                     <>
@@ -671,10 +715,10 @@ export function PartnerDashboard({
                             transitionDeliveryRequestStatus(
                               actor,
                               selectedRequest,
-                              'picked_up',
-                              'Produce picked up from farmer.',
+                              'pickup_confirmed',
+                              'Pickup confirmed at farmer location.',
                             ),
-                          'Marked Picked Up.',
+                          'Pickup confirmed.',
                         )
                       }
                     >
@@ -683,7 +727,28 @@ export function PartnerDashboard({
                     </Button>
                   )}
 
-                  {(selectedRequest.status === 'picked_up' || selectedRequest.status === 'pickup_confirmed') && (
+                  {selectedRequest.status === 'pickup_confirmed' && (
+                    <Button
+                      disabled={busy}
+                      onClick={() =>
+                        runAction(
+                          () =>
+                            transitionDeliveryRequestStatus(
+                              actor,
+                              selectedRequest,
+                              'picked_up',
+                              'Produce picked up from farmer.',
+                            ),
+                          'Marked Picked Up.',
+                        )
+                      }
+                    >
+                      <PackageCheck className="h-4 w-4" />
+                      Mark Picked Up
+                    </Button>
+                  )}
+
+                  {selectedRequest.status === 'picked_up' && (
                     <Button
                       disabled={busy}
                       onClick={() =>
@@ -710,9 +775,7 @@ export function PartnerDashboard({
                   </Button>
                 </div>
 
-                {(selectedRequest.status === 'out_for_delivery' ||
-                  selectedRequest.status === 'picked_up' ||
-                  selectedRequest.status === 'pickup_confirmed') && (
+                {selectedRequest.status === 'out_for_delivery' && (
                   <div className="border-t border-[#E0E5E2] pt-4 space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-xs font-semibold text-[#111816]">
@@ -738,7 +801,7 @@ export function PartnerDashboard({
                         className="font-mono tracking-widest"
                       />
                       <Button disabled={busy} onClick={handleVerifyAndComplete}>
-                        Complete
+                        Verify OTP &amp; Complete Delivery
                       </Button>
                     </div>
                   </div>

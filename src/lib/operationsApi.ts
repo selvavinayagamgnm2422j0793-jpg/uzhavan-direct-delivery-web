@@ -93,23 +93,35 @@ async function notifyEcommerceSync(
 }
 
 const VALID_TRANSITIONS: Record<string, DeliveryStatus[]> = {
-  order_confirmed: ['pending', 'partner_assigned', 'accepted', 'cancelled'],
-  pending: ['partner_assigned', 'accepted', 'cancelled'],
+  order_confirmed: ['pending', 'cancelled'],
+  pending: ['accepted', 'partner_assigned', 'cancelled'],
   partner_assigned: ['accepted', 'pending', 'cancelled'],
-  accepted: ['pickup_confirmed', 'picked_up', 'pending', 'cancelled'],
-  pickup_confirmed: ['picked_up', 'out_for_delivery', 'delivered', 'cancelled'],
-  picked_up: ['out_for_delivery', 'delivered', 'cancelled'],
+  accepted: ['pickup_confirmed', 'cancelled'],
+  pickup_confirmed: ['picked_up', 'cancelled'],
+  picked_up: ['out_for_delivery', 'cancelled'],
   out_for_delivery: ['delivered', 'cancelled'],
   delivered: [],
   cancelled: [],
 };
 
 const PARTNER_ALLOWED_TRANSITIONS: Record<string, DeliveryStatus[]> = {
-  accepted: ['pickup_confirmed', 'picked_up'],
-  pickup_confirmed: ['picked_up', 'out_for_delivery', 'delivered'],
-  picked_up: ['out_for_delivery', 'delivered'],
+  accepted: ['pickup_confirmed'],
+  pickup_confirmed: ['picked_up'],
+  picked_up: ['out_for_delivery'],
   out_for_delivery: ['delivered'],
 };
+
+function isUserRecordActive(userData: Record<string, unknown> | null | undefined): boolean {
+  if (!userData) return true;
+  if (userData.active === false || userData.isActive === false) return false;
+  if (userData.blocked === true || userData.isBlocked === true) return false;
+  if (userData.suspended === true || userData.disabled === true) return false;
+  const status = typeof userData.status === 'string' ? userData.status.toLowerCase() : '';
+  if (status === 'blocked' || status === 'suspended' || status === 'disabled' || status === 'inactive') {
+    return false;
+  }
+  return true;
+}
 
 interface WriteAttemptLog {
   collection: string;
@@ -156,27 +168,115 @@ function logDeliveryWriteDiagnostic(payload: {
   emailVerifiedProp: boolean;
   emailVerifiedClaim: boolean;
   partnerVerificationStatus: string | null;
+  userActive?: boolean;
   requestStatusBefore: string | null;
   targetStatus: string | null;
   writesAttempted: WriteAttemptLog[];
   err: unknown;
 }): void {
   const errorCode = (payload.err as { code?: string })?.code || 'unknown';
-  // Safe diagnostics: NEVER log passwords, tokens, customer addresses, prices, or secrets.
-  console.error('[DeliveryOps] Transaction rejected', {
+  const lastWrite = payload.writesAttempted[payload.writesAttempted.length - 1] || null;
+  // Safe development diagnostics: NEVER log credentials, tokens, passwords, or customer PII.
+  console.error('[DeliveryOps] Write rejected', {
     projectId: FIREBASE_PROJECT_ID,
     databaseId: FIRESTORE_DATABASE_ID,
-    functionName: payload.functionName,
-    path: `deliveryRequests/${payload.requestId}`,
+    failedOperation: payload.functionName,
+    documentPath: lastWrite?.path || `deliveryRequests/${payload.requestId}`,
+    currentStatus: payload.requestStatusBefore,
+    requestedStatus: payload.targetStatus,
+    changedFieldNames: lastWrite?.changedFields || [],
     uid: payload.uid,
     emailVerifiedProp: payload.emailVerifiedProp,
     emailVerifiedClaim: payload.emailVerifiedClaim,
     partnerVerificationStatus: payload.partnerVerificationStatus,
-    requestStatusBefore: payload.requestStatusBefore,
-    targetStatus: payload.targetStatus,
+    ...(typeof payload.userActive === 'boolean' ? { userActive: payload.userActive } : {}),
     writesAttempted: payload.writesAttempted,
     errorCode,
   });
+}
+
+async function syncRelatedOrderDocsBestEffort(payload: {
+  orderId?: string | null;
+  sellerOrderId?: string | null;
+  shipmentId?: string | null;
+  nextStatus: DeliveryStatus;
+  noteText: string;
+}): Promise<void> {
+  const now = serverTimestamp();
+
+  if (payload.orderId) {
+    const orderUpdate: Record<string, unknown> = {
+      deliveryStatus: payload.nextStatus,
+      updatedAt: now,
+    };
+    if (payload.nextStatus === 'delivered') orderUpdate.orderStatus = 'Delivered';
+    else if (payload.nextStatus === 'out_for_delivery') orderUpdate.orderStatus = 'Out for Delivery';
+    else if (payload.nextStatus === 'pickup_confirmed' || payload.nextStatus === 'picked_up') {
+      orderUpdate.orderStatus = 'Picked Up';
+    } else if (payload.nextStatus === 'cancelled') {
+      orderUpdate.orderStatus = 'Cancelled';
+    }
+    try {
+      await updateDoc(doc(db, 'orders', payload.orderId), orderUpdate);
+    } catch (err) {
+      console.warn('[DeliveryOps] Secondary order sync deferred', {
+        projectId: FIREBASE_PROJECT_ID,
+        databaseId: FIRESTORE_DATABASE_ID,
+        failedOperation: 'syncOrderStatus',
+        documentPath: `orders/${payload.orderId}`,
+        requestedStatus: payload.nextStatus,
+        changedFieldNames: Object.keys(orderUpdate),
+        errorCode: (err as { code?: string })?.code || 'unknown',
+      });
+    }
+  }
+
+  if (payload.sellerOrderId) {
+    const sellerUpdate: Record<string, unknown> = { updatedAt: now };
+    if (payload.nextStatus === 'delivered') sellerUpdate.status = 'Delivered';
+    else if (payload.nextStatus === 'out_for_delivery') sellerUpdate.status = 'Out for Delivery';
+    else if (payload.nextStatus === 'pickup_confirmed' || payload.nextStatus === 'picked_up') {
+      sellerUpdate.status = 'Picked Up';
+    } else if (payload.nextStatus === 'cancelled') {
+      sellerUpdate.status = 'Cancelled';
+    }
+    if (Object.keys(sellerUpdate).length > 1) {
+      try {
+        await updateDoc(doc(db, 'sellerOrders', payload.sellerOrderId), sellerUpdate);
+      } catch (err) {
+        console.warn('[DeliveryOps] Secondary sellerOrder sync deferred', {
+          projectId: FIREBASE_PROJECT_ID,
+          databaseId: FIRESTORE_DATABASE_ID,
+          failedOperation: 'syncSellerOrderStatus',
+          documentPath: `sellerOrders/${payload.sellerOrderId}`,
+          requestedStatus: payload.nextStatus,
+          changedFieldNames: Object.keys(sellerUpdate),
+          errorCode: (err as { code?: string })?.code || 'unknown',
+        });
+      }
+    }
+  }
+
+  if (payload.shipmentId) {
+    try {
+      const shipRef = doc(db, 'shipments', payload.shipmentId);
+      const shipUpdate = {
+        status: payload.nextStatus,
+        updatedAt: now,
+      };
+      await updateDoc(shipRef, shipUpdate);
+    } catch (err) {
+      console.warn('[DeliveryOps] Secondary shipment sync deferred', {
+        projectId: FIREBASE_PROJECT_ID,
+        databaseId: FIRESTORE_DATABASE_ID,
+        failedOperation: 'syncShipmentStatus',
+        documentPath: `shipments/${payload.shipmentId}`,
+        requestedStatus: payload.nextStatus,
+        changedFieldNames: ['status', 'updatedAt'],
+        errorCode: (err as { code?: string })?.code || 'unknown',
+      });
+    }
+  }
 }
 
 async function sendOrderNotificationBestEffort(payload: {
@@ -1110,16 +1210,27 @@ export async function rejectDeliveryRequestAtomic(
 }
 
 /**
- * Atomic workflow status transition with strict ownership, approved-partner profile check,
- * and valid state-machine enforcement. Preserves `acceptedAt` on existing `deliveryAssignments`,
- * never alters protected financial/customer/farmer fields, and sends notifications after commit.
+ * Atomic workflow status transition enforcing:
+ * - Strict sequential chain: pending -> accepted -> pickup_confirmed -> picked_up -> out_for_delivery -> delivered
+ * - Assigned partner ownership (`auth.uid === current.assignedPartnerId`)
+ * - Active user account (`isActiveUser()`) + approved `deliveryPartners/{uid}` profile (customer role preserved)
+ * - Partner `deliveryRequests` updates modify ONLY: `status`, optional `liveLocation`, `updatedAt` (`serverTimestamp()`)
+ * - Partner `deliveryAssignments` updates modify ONLY: `status`, optional `completedAt` (only on `delivered`), `updatedAt`
+ * - `trackingEvents` record uses `updatedBy: auth.uid` and `timestamp: serverTimestamp()`
+ *
+ * Keeps the core atomic transaction strictly to `deliveryRequests`, `deliveryAssignments`, and `trackingEvents`
+ * (plus `auditLogs` for admins) so restricted partner writes on `orders`/`sellerOrders`/`shipments` can never
+ * roll back Confirm Pickup. Secondary order documents sync immediately after commit via best-effort updates.
  */
 export async function transitionDeliveryRequestStatus(
   actor: UserProfile,
   request: DeliveryRequest,
   nextStatus: DeliveryStatus,
   note: string,
-  extra?: { failureReason?: string; otpVerified?: boolean },
+  extra?: {
+    failureReason?: string;
+    liveLocation?: { lat: number; lng: number; heading?: number; speedKmh?: number; updatedAt?: unknown };
+  },
 ): Promise<void> {
   const authDiag = await ensureAuthenticatedActor(actor.uid);
   const shipmentId = request.shipmentId || (await findShipmentIdForSellerOrder(request.sellerOrderId));
@@ -1128,32 +1239,44 @@ export async function transitionDeliveryRequestStatus(
 
   let requestStatusBefore: string | null = request.status || null;
   let partnerVerificationStatus: string | null = null;
+  let userActive = true;
+  let committedOrderId = request.orderId || '';
+  let committedSellerOrderId = request.sellerOrderId || '';
+  let committedByAdmin = false;
   const writesAttempted: WriteAttemptLog[] = [];
 
   try {
     await runTransaction(db, async (tx) => {
       writesAttempted.length = 0;
       const reqRef = doc(db, 'deliveryRequests', request.id);
+      const userRef = doc(db, 'users', authDiag.uid);
       const partnerRef = doc(db, 'deliveryPartners', authDiag.uid);
       const assignRef = doc(db, 'deliveryAssignments', request.id);
-      const shipmentRef = shipmentId ? doc(db, 'shipments', shipmentId) : null;
 
-      const [reqSnap, partnerSnap, assignSnap, shipmentSnap] = await Promise.all([
+      const [reqSnap, userSnap, partnerSnap, assignSnap] = await Promise.all([
         tx.get(reqRef),
+        tx.get(userRef),
         tx.get(partnerRef),
         tx.get(assignRef),
-        shipmentRef ? tx.get(shipmentRef) : Promise.resolve(null),
       ]);
 
       if (!reqSnap.exists()) throw new Error('Delivery request not found.');
       const current = reqSnap.data() as DeliveryRequest;
       requestStatusBefore = current.status || null;
+      committedOrderId = current.orderId || request.orderId || '';
+      committedSellerOrderId = current.sellerOrderId || request.sellerOrderId || '';
+
+      userActive = isUserRecordActive(userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null);
+      if (!userActive) {
+        throw new Error('Your account is not active and cannot update delivery statuses.');
+      }
 
       partnerVerificationStatus = partnerSnap.exists()
         ? String((partnerSnap.data() as DeliveryPartner).verificationStatus || '')
         : null;
 
       const isAdmin = isAdminRole(actor.role) || actor.role === 'delivery_manager';
+      committedByAdmin = isAdmin;
       const isApprovedPartner = partnerSnap.exists() && partnerVerificationStatus === 'approved';
       const isAssignedPartner = current.assignedPartnerId === authDiag.uid;
 
@@ -1165,34 +1288,55 @@ export async function transitionDeliveryRequestStatus(
         ? VALID_TRANSITIONS[current.status] || []
         : PARTNER_ALLOWED_TRANSITIONS[current.status] || [];
       if (!allowedNext.includes(nextStatus)) {
-        throw new Error(`Invalid transition from ${current.status} to ${nextStatus}.`);
+        throw new Error(`Invalid status transition from "${current.status}" to "${nextStatus}". Follow the required delivery sequence without skipping steps.`);
       }
 
+      // Strictly permitted fields for assigned partner updates: status, liveLocation (only when provided), updatedAt
       const reqUpdates: Record<string, unknown> = {
         status: nextStatus,
         updatedAt: now,
       };
-      if (extra?.failureReason !== undefined) {
+      if (extra?.liveLocation) {
+        reqUpdates.liveLocation = {
+          lat: extra.liveLocation.lat,
+          lng: extra.liveLocation.lng,
+          ...(typeof extra.liveLocation.heading === 'number' ? { heading: extra.liveLocation.heading } : {}),
+          ...(typeof extra.liveLocation.speedKmh === 'number' ? { speedKmh: extra.liveLocation.speedKmh } : {}),
+          updatedAt: extra.liveLocation.updatedAt ?? new Date().toISOString(),
+        };
+      }
+      if (isAdmin && extra?.failureReason !== undefined) {
         reqUpdates.failureReason = extra.failureReason.trim().slice(0, 260);
       }
-      if (extra?.otpVerified !== undefined) {
-        reqUpdates.otpVerified = extra.otpVerified;
-      }
-      writesAttempted.push({ collection: 'deliveryRequests', operation: 'update', path: `deliveryRequests/${request.id}`, changedFields: Object.keys(reqUpdates) });
+
+      writesAttempted.push({
+        collection: 'deliveryRequests',
+        operation: 'update',
+        path: `deliveryRequests/${request.id}`,
+        changedFields: Object.keys(reqUpdates),
+      });
       tx.update(reqRef, reqUpdates);
 
       if (current.assignedPartnerId) {
         if (assignSnap.exists()) {
-          // Preserve immutable fields (`acceptedAt`, `partnerId`, `orderId`, `deliveryFee`, etc.)
-          const assignUpdate = {
+          // Modify ONLY: status, completedAt (only on delivered), updatedAt
+          const assignUpdate: Record<string, unknown> = {
             status: nextStatus,
             updatedAt: now,
           };
-          writesAttempted.push({ collection: 'deliveryAssignments', operation: 'update', path: `deliveryAssignments/${request.id}`, changedFields: Object.keys(assignUpdate) });
+          if (nextStatus === 'delivered') {
+            assignUpdate.completedAt = now;
+          }
+          writesAttempted.push({
+            collection: 'deliveryAssignments',
+            operation: 'update',
+            path: `deliveryAssignments/${request.id}`,
+            changedFields: Object.keys(assignUpdate),
+          });
           tx.update(assignRef, assignUpdate);
         } else {
           // Safe backfill for an existing accepted assignment created before deliveryAssignments doc existed
-          const assignCreate = {
+          const assignCreate: Record<string, unknown> = {
             requestId: request.id,
             orderId: current.orderId,
             sellerOrderId: current.sellerOrderId,
@@ -1205,48 +1349,17 @@ export async function transitionDeliveryRequestStatus(
             deliveryFee: Number(current.deliveryFee || 0),
             status: nextStatus,
             acceptedAt: now,
+            ...(nextStatus === 'delivered' ? { completedAt: now } : {}),
             updatedAt: now,
           };
-          writesAttempted.push({ collection: 'deliveryAssignments', operation: 'create', path: `deliveryAssignments/${request.id}`, changedFields: Object.keys(assignCreate) });
+          writesAttempted.push({
+            collection: 'deliveryAssignments',
+            operation: 'create',
+            path: `deliveryAssignments/${request.id}`,
+            changedFields: Object.keys(assignCreate),
+          });
           tx.set(assignRef, assignCreate);
         }
-      }
-
-      if (current.orderId) {
-        const orderUpdate: Record<string, unknown> = {
-          deliveryStatus: nextStatus,
-          updatedAt: now,
-        };
-        if (nextStatus === 'delivered') orderUpdate.orderStatus = 'Delivered';
-        else if (nextStatus === 'out_for_delivery') orderUpdate.orderStatus = 'Out for Delivery';
-        else if (nextStatus === 'picked_up' || nextStatus === 'pickup_confirmed') orderUpdate.orderStatus = 'Picked Up';
-        else if (nextStatus === 'cancelled') orderUpdate.orderStatus = 'Cancelled';
-        writesAttempted.push({ collection: 'orders', operation: 'update', path: `orders/${current.orderId}`, changedFields: Object.keys(orderUpdate) });
-        tx.update(doc(db, 'orders', current.orderId), orderUpdate);
-      }
-
-      if (current.sellerOrderId) {
-        const sellerUpdate: Record<string, unknown> = { updatedAt: now };
-        if (nextStatus === 'delivered') sellerUpdate.status = 'Delivered';
-        else if (nextStatus === 'out_for_delivery') sellerUpdate.status = 'Out for Delivery';
-        else if (nextStatus === 'picked_up' || nextStatus === 'pickup_confirmed') sellerUpdate.status = 'Picked Up';
-        else if (nextStatus === 'cancelled') sellerUpdate.status = 'Cancelled';
-        writesAttempted.push({ collection: 'sellerOrders', operation: 'update', path: `sellerOrders/${current.sellerOrderId}`, changedFields: Object.keys(sellerUpdate) });
-        tx.update(doc(db, 'sellerOrders', current.sellerOrderId), sellerUpdate);
-      }
-
-      if (shipmentRef && shipmentSnap?.exists()) {
-        const prevHistory = Array.isArray(shipmentSnap.data()?.history) ? shipmentSnap.data()?.history : [];
-        const shipUpdate = {
-          status: nextStatus,
-          history: [
-            ...prevHistory,
-            { status: nextStatus, note: noteText, timestamp: new Date().toISOString() },
-          ],
-          updatedAt: now,
-        };
-        writesAttempted.push({ collection: 'shipments', operation: 'update', path: `shipments/${shipmentId}`, changedFields: Object.keys(shipUpdate) });
-        tx.update(shipmentRef, shipUpdate);
       }
 
       const trkId = makeEventId('trk');
@@ -1260,15 +1373,27 @@ export async function transitionDeliveryRequestStatus(
         status: nextStatus,
         note: noteText,
         updatedBy: authDiag.uid,
-        location: null,
+        location: extra?.liveLocation
+          ? { lat: extra.liveLocation.lat, lng: extra.liveLocation.lng }
+          : null,
         timestamp: now,
       };
-      writesAttempted.push({ collection: 'trackingEvents', operation: 'create', path: `trackingEvents/${trkId}`, changedFields: Object.keys(trkPayload) });
+      writesAttempted.push({
+        collection: 'trackingEvents',
+        operation: 'create',
+        path: `trackingEvents/${trkId}`,
+        changedFields: Object.keys(trkPayload),
+      });
       tx.set(doc(db, 'trackingEvents', trkId), trkPayload);
 
       if (isAdmin) {
         const audId = makeEventId('aud');
-        writesAttempted.push({ collection: 'auditLogs', operation: 'create', path: `auditLogs/${audId}`, changedFields: ['actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt'] });
+        writesAttempted.push({
+          collection: 'auditLogs',
+          operation: 'create',
+          path: `auditLogs/${audId}`,
+          changedFields: ['actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt'],
+        });
         tx.set(doc(db, 'auditLogs', audId), {
           actorUid: authDiag.uid,
           actorEmail: actor.email.slice(0, 160),
@@ -1279,6 +1404,16 @@ export async function transitionDeliveryRequestStatus(
           createdAt: now,
         });
       }
+    });
+
+    // Post-commit non-blocking sync for secondary order documents (never rolls back core delivery state).
+    // AgriMart's Customer Tracking Dashboard reads `deliveryRequests` and `trackingEvents` in real time.
+    await syncRelatedOrderDocsBestEffort({
+      orderId: committedOrderId,
+      sellerOrderId: committedSellerOrderId,
+      shipmentId: committedByAdmin || shipmentId ? shipmentId : null,
+      nextStatus,
+      noteText,
     });
 
     // Non-blocking customer notification (runs after atomic commit)
@@ -1302,7 +1437,8 @@ export async function transitionDeliveryRequestStatus(
     const rawMsg = err instanceof Error ? err.message : String(err);
     if (
       rawMsg.includes('Only the assigned approved delivery partner') ||
-      rawMsg.includes('Invalid transition') ||
+      rawMsg.includes('Invalid status transition') ||
+      rawMsg.includes('Your account is not active') ||
       rawMsg.includes('Delivery request not found')
     ) {
       throw err;
@@ -1314,6 +1450,7 @@ export async function transitionDeliveryRequestStatus(
       emailVerifiedProp: authDiag.emailVerifiedProp,
       emailVerifiedClaim: authDiag.emailVerifiedClaim,
       partnerVerificationStatus,
+      userActive,
       requestStatusBefore,
       targetStatus: nextStatus,
       writesAttempted,
@@ -1506,7 +1643,16 @@ export async function generateRequestOtp(request: DeliveryRequest): Promise<{ pr
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `deliveryRequests/${request.id}`);
+    // Non-blocking: server otpStore remains authoritative when partner updates
+    // on deliveryRequests are restricted strictly to ['status', 'liveLocation', 'updatedAt'].
+    console.warn('[DeliveryOps] Optional OTP hash mirror skipped', {
+      projectId: FIREBASE_PROJECT_ID,
+      databaseId: FIRESTORE_DATABASE_ID,
+      failedOperation: 'generateRequestOtp',
+      documentPath: `deliveryRequests/${request.id}`,
+      changedFieldNames: ['otpHash', 'otpSalt', 'otpVerified', 'updatedAt'],
+      errorCode: (err as { code?: string })?.code || 'unknown',
+    });
   }
   return { previewOtp: data.previewOtp, expiresAt: data.expiresAt };
 }
